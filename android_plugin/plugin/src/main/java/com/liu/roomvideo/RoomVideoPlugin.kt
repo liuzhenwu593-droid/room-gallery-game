@@ -252,7 +252,7 @@ class RoomVideoPlugin(godot: Godot) : GodotPlugin(godot) {
     }
 
     private fun sanitizeBase(name: String): String {
-        val cleaned = name.replace(Regex("[^A-Za-z0-9_\-\u4e00-\u9fff]"), "_").trim('_')
+        val cleaned = name.replace(Regex("[^A-Za-z0-9_\u4e00-\u9fff-]"), "_").trim('_')
         return cleaned.ifEmpty { "picked" }.take(60)
     }
 

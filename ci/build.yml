@@ -23,8 +23,8 @@ env:
   PROJECT_DIR: project
   PLUGIN_DIR: android_plugin
   PACKAGE_NAME: com.liu.roomgallery
-  VERSION_NAME: "1.0.0"
-  VERSION_CODE: "1" # 每次正式发版手动 +1；同 code 覆盖安装也可以（同签名）
+  VERSION_NAME: "1.1.0"
+  VERSION_CODE: "2" # 每次正式发版手动 +1；同 code 覆盖安装也可以（同签名）
   APK_NAME: room-gallery-1.0.0.apk
 
 jobs:
@@ -69,8 +69,6 @@ jobs:
 
       - name: 安装 Android SDK 组件
         uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools'
       - name: sdkmanager 安装 platform/build-tools/NDK
         run: |
           yes | sdkmanager --licenses > /dev/null || true

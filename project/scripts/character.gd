@@ -1,39 +1,27 @@
 class_name RoomCharacter
 extends Node3D
-## 原创成年女生角色：JK 制服，程序化平滑建模（球/胶囊/车削曲面，无方块小人，无外部素材）。
-## 身高约 1.62m，原点在脚底中心，面朝 -Z。坐姿时根节点应放在座面高度（hips 约在根上 0.13m）。
+## 女生角色：Quaternius Universal Base Characters（CC0）人体/长发骨骼模型，
+## 修形后配原创 JK 制服网格（assets/models/girl.glb，来源与许可证见 assets/models/README.md）。
+## 身高约 1.63m，原点在脚底中心，面朝 -Z。坐姿时根节点应放在座面高度。
 ## 主逻辑每帧写入 move_speed / grounded；动作、换装、发型、视线见下方接口。
+## 姿态系统沿用角度姿态字典，_apply_pose 把角度换算成骨骼旋转。
 
 var move_speed: float = 0.0
 var grounded: bool = true
 
-const HIP_Y := 0.84
+const HIP_Y := 0.862
+const GirlScene: PackedScene = preload("res://assets/models/girl.glb")
 
 var _model: Node3D
-var _hips: Node3D
-var _spine: Node3D
-var _chest: Node3D
-var _head: Node3D
-var _skirt: Node3D
-var _skirt_mesh: MeshInstance3D
-var _joints: Dictionary = {}
-
-var _mat_skin: StandardMaterial3D
-var _mat_hair: StandardMaterial3D
-var _mat_hair_light: StandardMaterial3D
-var _mat_blazer: StandardMaterial3D
-var _mat_blazer_dark: StandardMaterial3D
-var _mat_shirt: StandardMaterial3D
-var _mat_bow: StandardMaterial3D
-var _mat_skirt: StandardMaterial3D
-var _mat_sock: StandardMaterial3D
-var _mat_stripe: StandardMaterial3D
-var _mat_shoe: StandardMaterial3D
-
-var _hair_groups: Array = []          # 0 披发 / 1 双马尾 / 2 单马尾 的专属部件组
-var _spring_chains: Array = []        # {node, rest:Vector3, vel:Vector3, stiff, phase}
-var _eyes: Array = []
-var _mouth: MeshInstance3D
+var _skel: Skeleton3D
+var _bone_idx: Dictionary = {}        # name -> bone index
+var _bone_rest_local: Dictionary = {} # name -> Basis
+var _bone_parent_global: Dictionary = {} # name -> Basis (parent rest global)
+var _pelvis_rest_pos: Vector3
+var _pelvis_parent_basis: Basis
+var _pelvis_rest_global: Vector3
+var _meshes: Dictionary = {}          # node name -> MeshInstance3D
+var _mats: Dictionary = {}            # material name -> duplicated StandardMaterial3D
 
 var _time: float = 0.0
 var _walk_phase: float = 0.0
@@ -51,122 +39,95 @@ var _outfit: int = 0
 var _hairstyle: int = 0
 var _prev_pos: Vector3 = Vector3.ZERO
 var _vel: Vector3 = Vector3.ZERO
-var _skirt_rot: Vector3 = Vector3.ZERO
-var _skirt_vel: Vector3 = Vector3.ZERO
 var _happy: float = 0.0
 var _built: bool = false
+
+# 裙摆/发尾弹簧：{bones:[names], rot:Vector3, vel:Vector3, stiff:float, phase:float}
+var _skirt_spring := {"rot": Vector3.ZERO, "vel": Vector3.ZERO}
+var _tail_springs: Array = []
 
 const ACTION_DUR := {
 	"wave": 2.4, "heart": 2.6, "dance": 4.2, "spin": 1.7, "crouch": 2.2,
 	"clap": 2.2, "bow": 2.4, "stretch": 2.8, "point": 2.0, "jump": 1.05,
 }
 
-# ---------------------------------------------------------------- 材质/网格工具
-func _mat(c: Color, rough: float = 0.75, metallic: float = 0.0) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = c
-	m.roughness = rough
-	m.metallic = metallic
-	return m
+func _init() -> void:
+	_build()
 
-func _sphere(parent: Node3D, pos: Vector3, scl: Vector3, mat: Material, rot: Vector3 = Vector3.ZERO) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var sm := SphereMesh.new()
-	sm.radius = 1.0
-	sm.height = 2.0
-	sm.radial_segments = 22
-	sm.rings = 15
-	mi.mesh = sm
-	mi.material_override = mat
-	mi.position = pos
-	mi.scale = scl
-	mi.rotation = rot
-	parent.add_child(mi)
-	return mi
+func _build() -> void:
+	if _built:
+		return
+	_built = true
+	_model = Node3D.new()
+	_model.name = "Model"
+	_model.rotation.y = PI  # glTF 模型面朝 +Z，转到 -Z 与主逻辑一致
+	add_child(_model)
+	var girl := GirlScene.instantiate()
+	_model.add_child(girl)
+	_skel = _find_skeleton(girl)
+	_collect_meshes(girl)
+	_setup_bones()
+	_setup_materials()
+	_tail_springs = [
+		{"bones": ["twin_l_0", "twin_l_1", "twin_l_2"], "rot": Vector3.ZERO, "vel": Vector3.ZERO, "stiff": 46.0, "phase": 0.0, "style": 1},
+		{"bones": ["twin_r_0", "twin_r_1", "twin_r_2"], "rot": Vector3.ZERO, "vel": Vector3.ZERO, "stiff": 46.0, "phase": 1.7, "style": 1},
+		{"bones": ["pony_0", "pony_1", "pony_2"], "rot": Vector3.ZERO, "vel": Vector3.ZERO, "stiff": 42.0, "phase": 0.6, "style": 2},
+		{"bones": ["hairback_0", "hairback_1", "hairback_2"], "rot": Vector3.ZERO, "vel": Vector3.ZERO, "stiff": 40.0, "phase": 1.1, "style": 0},
+	]
+	_apply_outfit(0)
+	_apply_hairstyle(0)
+	_pose = _idle_pose()
+	_apply_pose(_pose)
+	_prev_pos = Vector3.ZERO
 
-func _capsule(parent: Node3D, pos: Vector3, radius: float, height: float, mat: Material, rot: Vector3 = Vector3.ZERO, scl: Vector3 = Vector3.ONE) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var cm := CapsuleMesh.new()
-	cm.radius = radius
-	cm.height = maxf(height, radius * 2.01)
-	cm.radial_segments = 16
-	cm.rings = 6
-	mi.mesh = cm
-	mi.material_override = mat
-	mi.position = pos
-	mi.rotation = rot
-	mi.scale = scl
-	parent.add_child(mi)
-	return mi
+func _find_skeleton(n: Node) -> Skeleton3D:
+	if n is Skeleton3D:
+		return n
+	for c in n.get_children():
+		var r := _find_skeleton(c)
+		if r:
+			return r
+	return null
 
-func _cylinder(parent: Node3D, pos: Vector3, r_top: float, r_bot: float, height: float, mat: Material, rot: Vector3 = Vector3.ZERO, scl: Vector3 = Vector3.ONE) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var cm := CylinderMesh.new()
-	cm.top_radius = r_top
-	cm.bottom_radius = r_bot
-	cm.height = height
-	cm.radial_segments = 28
-	mi.mesh = cm
-	mi.material_override = mat
-	mi.position = pos
-	mi.rotation = rot
-	mi.scale = scl
-	parent.add_child(mi)
-	return mi
+func _collect_meshes(n: Node) -> void:
+	if n is MeshInstance3D:
+		_meshes[n.name] = n
+	for c in n.get_children():
+		_collect_meshes(c)
 
-func _torus(parent: Node3D, pos: Vector3, inner: float, outer: float, mat: Material, rot: Vector3 = Vector3.ZERO, scl: Vector3 = Vector3.ONE) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var tm := TorusMesh.new()
-	tm.inner_radius = inner
-	tm.outer_radius = outer
-	tm.rings = 28
-	tm.ring_segments = 12
-	mi.mesh = tm
-	mi.material_override = mat
-	mi.position = pos
-	mi.rotation = rot
-	mi.scale = scl
-	parent.add_child(mi)
-	return mi
+func _setup_bones() -> void:
+	for i in range(_skel.get_bone_count()):
+		var bname := _skel.get_bone_name(i)
+		_bone_idx[bname] = i
+		_bone_rest_local[bname] = _skel.get_bone_rest(i).basis.orthonormalized()
+		var parent := _skel.get_bone_parent(i)
+		if parent >= 0:
+			_bone_parent_global[bname] = _skel.get_bone_global_rest(parent).basis.orthonormalized()
+		else:
+			_bone_parent_global[bname] = Basis.IDENTITY
+	var pelvis: int = _bone_idx["pelvis"]
+	_pelvis_rest_pos = _skel.get_bone_rest(pelvis).origin
+	_pelvis_rest_global = _skel.get_bone_global_rest(pelvis).origin
+	_pelvis_parent_basis = _bone_parent_global["pelvis"]
 
-## 车削曲面：profile = [[半径, y], ...] 自下而上；pleats>0 时半径随角度起伏做百褶。
-func _lathe(parent: Node3D, profile: Array, mat: Material, z_scale: float = 1.0, pleats: int = 0, pleat_amp: float = 0.0, uv_repeat: float = 1.0) -> MeshInstance3D:
-	var seg := 52
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for i in range(profile.size() - 1):
-		var r0: float = profile[i][0]
-		var y0: float = profile[i][1]
-		var r1: float = profile[i + 1][0]
-		var y1: float = profile[i + 1][1]
-		for j in range(seg):
-			var a0 := TAU * float(j) / float(seg)
-			var a1 := TAU * float(j + 1) / float(seg)
-			var p := func(a: float, r: float, y: float) -> Vector3:
-				var rr := r
-				if pleats > 0:
-					rr *= 1.0 + pleat_amp * cos(a * float(pleats))
-				return Vector3(cos(a) * rr, y, sin(a) * rr * z_scale)
-			var v00: Vector3 = p.call(a0, r0, y0)
-			var v10: Vector3 = p.call(a1, r0, y0)
-			var v01: Vector3 = p.call(a0, r1, y1)
-			var v11: Vector3 = p.call(a1, r1, y1)
-			var u0 := float(j) / float(seg) * uv_repeat
-			var u1 := float(j + 1) / float(seg) * uv_repeat
-			var w0 := float(i) / float(profile.size() - 1)
-			var w1 := float(i + 1) / float(profile.size() - 1)
-			st.set_uv(Vector2(u0, w0)); st.add_vertex(v00)
-			st.set_uv(Vector2(u1, w0)); st.add_vertex(v10)
-			st.set_uv(Vector2(u0, w1)); st.add_vertex(v01)
-			st.set_uv(Vector2(u1, w0)); st.add_vertex(v10)
-			st.set_uv(Vector2(u1, w1)); st.add_vertex(v11)
-			st.set_uv(Vector2(u0, w1)); st.add_vertex(v01)
-	st.generate_normals()
-	var mi := MeshInstance3D.new()
-	mi.mesh = st.commit()
-	mi.material_override = mat
-	parent.add_child(mi)
-	return mi
+func _setup_materials() -> void:
+	# 按材质名复制一份并设为各网格的 surface override，换装只改这几份材质。
+	for node_name in _meshes.keys():
+		var mi: MeshInstance3D = _meshes[node_name]
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.mesh.surface_get_material(s) as StandardMaterial3D
+			if mat == null:
+				continue
+			if not _mats.has(mat.resource_name):
+				var dup := mat.duplicate() as StandardMaterial3D
+				dup.resource_name = mat.resource_name
+				_mats[mat.resource_name] = dup
+			mi.set_surface_override_material(s, _mats[mat.resource_name])
+
+# ---------------------------------------------------------------- 外观接口
+func set_outfit(index: int) -> void:
+	_outfit = clampi(index, 0, 2)
+	_apply_outfit(_outfit)
 
 func _plaid_texture(base: Color, stripe_a: Color, stripe_b: Color, line: Color) -> ImageTexture:
 	var s := 256
@@ -184,257 +145,57 @@ func _plaid_texture(base: Color, stripe_a: Color, stripe_b: Color, line: Color) 
 				c = line
 			if bx >= 52 and bx <= 54 or by >= 52 and by <= 54:
 				c = c.lerp(Color.WHITE, 0.5)
-			img.set_pixel(x, y, c)
+			# 布纹颗粒
+			var grain := 0.96 + 0.04 * float((x * 7 + y * 13) % 5) / 4.0
+			img.set_pixel(x, y, Color(c.r * grain, c.g * grain, c.b * grain))
 	img.generate_mipmaps()
 	return ImageTexture.create_from_image(img)
 
-func _node(parent: Node3D, pos: Vector3, node_name: String = "") -> Node3D:
-	var n := Node3D.new()
-	n.position = pos
-	if node_name != "":
-		n.name = node_name
-	parent.add_child(n)
-	return n
-
-# ---------------------------------------------------------------- 建模
-func _init() -> void:
-	_build()
-
-func _build() -> void:
-	if _built:
-		return
-	_built = true
-	_mat_skin = _mat(Color(1.0, 0.85, 0.74), 0.55)
-	_mat_hair = _mat(Color(0.16, 0.09, 0.06), 0.45)
-	_mat_hair_light = _mat(Color(0.24, 0.14, 0.09), 0.4)
-	_mat_blazer = _mat(Color(0.10, 0.14, 0.32), 0.8)
-	_mat_blazer_dark = _mat(Color(0.07, 0.10, 0.24), 0.8)
-	_mat_shirt = _mat(Color(0.97, 0.97, 0.99), 0.7)
-	_mat_bow = _mat(Color(0.78, 0.10, 0.16), 0.55)
-	_mat_skirt = StandardMaterial3D.new()
-	_mat_skirt.roughness = 0.85
-	_mat_skirt.cull_mode = BaseMaterial3D.CULL_DISABLED
-	_mat_sock = _mat(Color(0.96, 0.96, 0.98), 0.8)
-	_mat_stripe = _mat(Color(0.10, 0.14, 0.32), 0.7)
-	_mat_shoe = _mat(Color(0.16, 0.09, 0.06), 0.35)
-
-	_model = _node(self, Vector3.ZERO, "Model")
-	_hips = _node(_model, Vector3(0, HIP_Y, 0), "Hips")
-	_joints["hips"] = _hips
-	# 骨盆（裙下打底，避免空隙）
-	_sphere(_hips, Vector3(0, 0.01, 0), Vector3(0.145, 0.105, 0.105), _mat_blazer_dark)
-
-	_spine = _node(_hips, Vector3(0, 0.08, 0), "Spine")
-	_joints["spine"] = _spine
-	_chest = _node(_spine, Vector3(0, 0.20, 0), "Chest")
-	_joints["chest"] = _chest
-
-	# 西装躯干（车削，椭圆截面）
-	_lathe(_chest, [
-		[0.148, -0.31], [0.138, -0.24], [0.118, -0.14], [0.122, -0.04],
-		[0.138, 0.05], [0.140, 0.12], [0.122, 0.19], [0.075, 0.235], [0.045, 0.25],
-	], _mat_blazer, 0.76)
-	# 肩部圆润过渡
-	_sphere(_chest, Vector3(0, 0.175, 0), Vector3(0.165, 0.075, 0.105), _mat_blazer)
-	# 胸部柔和轮廓（西装面料下）
-	_sphere(_chest, Vector3(-0.056, 0.005, -0.070), Vector3(0.054, 0.048, 0.032), _mat_blazer)
-	_sphere(_chest, Vector3(0.056, 0.005, -0.070), Vector3(0.054, 0.048, 0.032), _mat_blazer)
-	# 白衬衫前襟 + V 领
-	_sphere(_chest, Vector3(0, 0.10, -0.088), Vector3(0.068, 0.135, 0.038), _mat_shirt, Vector3(deg_to_rad(-6), 0, 0))
-	# 翻领
-	_sphere(_chest, Vector3(-0.072, 0.105, -0.098), Vector3(0.034, 0.125, 0.016), _mat_blazer_dark, Vector3(deg_to_rad(-8), deg_to_rad(14), deg_to_rad(-24)))
-	_sphere(_chest, Vector3(0.072, 0.105, -0.098), Vector3(0.034, 0.125, 0.016), _mat_blazer_dark, Vector3(deg_to_rad(-8), deg_to_rad(-14), deg_to_rad(24)))
-	# 衬衫领
-	_torus(_chest, Vector3(0, 0.235, -0.008), 0.038, 0.062, _mat_shirt, Vector3(deg_to_rad(90), 0, 0), Vector3(1, 1, 0.8))
-	# 红领结
-	var bow := _node(_chest, Vector3(0, 0.205, -0.112), "Bow")
-	_sphere(bow, Vector3(-0.038, 0, 0), Vector3(0.042, 0.026, 0.014), _mat_bow, Vector3(0, 0, deg_to_rad(18)))
-	_sphere(bow, Vector3(0.038, 0, 0), Vector3(0.042, 0.026, 0.014), _mat_bow, Vector3(0, 0, deg_to_rad(-18)))
-	_sphere(bow, Vector3(-0.020, -0.045, -0.002), Vector3(0.016, 0.034, 0.010), _mat_bow, Vector3(0, 0, deg_to_rad(14)))
-	_sphere(bow, Vector3(0.020, -0.045, -0.002), Vector3(0.016, 0.034, 0.010), _mat_bow, Vector3(0, 0, deg_to_rad(-14)))
-	_sphere(bow, Vector3.ZERO, Vector3(0.018, 0.018, 0.016), _mat_bow)
-	# 金纽扣 + 口袋盖 + 胸袋手帕
-	var mat_gold := _mat(Color(0.85, 0.65, 0.25), 0.3, 0.8)
-	_sphere(_chest, Vector3(0, -0.075, -0.104), Vector3.ONE * 0.013, mat_gold)
-	_sphere(_chest, Vector3(0, -0.165, -0.098), Vector3.ONE * 0.013, mat_gold)
-	_sphere(_chest, Vector3(-0.098, -0.20, -0.078), Vector3(0.046, 0.017, 0.013), _mat_blazer_dark, Vector3(0, deg_to_rad(28), 0))
-	_sphere(_chest, Vector3(0.098, -0.20, -0.078), Vector3(0.046, 0.017, 0.013), _mat_blazer_dark, Vector3(0, deg_to_rad(-28), 0))
-	_sphere(_chest, Vector3(0.088, 0.085, -0.088), Vector3(0.026, 0.010, 0.010), _mat_shirt, Vector3(0, deg_to_rad(-24), deg_to_rad(-8)))
-
-	_build_arm(1.0)   # 左 +X
-	_build_arm(-1.0)  # 右 -X
-	_build_leg(1.0)
-	_build_leg(-1.0)
-	_build_skirt()
-	_build_head()
-	_apply_outfit(0)
-	_pose = _idle_pose()
-	_apply_pose(_pose)
-	_prev_pos = Vector3.ZERO
-
-func _build_arm(side: float) -> void:
-	var tag := "L" if side > 0.0 else "R"
-	var sh := _node(_chest, Vector3(side * 0.172, 0.155, 0), "Shoulder" + tag)
-	_joints["sh" + tag] = sh
-	_sphere(sh, Vector3.ZERO, Vector3.ONE * 0.060, _mat_blazer)
-	_capsule(sh, Vector3(0, -0.125, 0), 0.047, 0.30, _mat_blazer, Vector3.ZERO, Vector3(1, 1, 0.92))
-	var el := _node(sh, Vector3(0, -0.26, 0), "Elbow" + tag)
-	_joints["el" + tag] = el
-	_sphere(el, Vector3.ZERO, Vector3.ONE * 0.042, _mat_blazer)
-	_capsule(el, Vector3(0, -0.105, 0), 0.040, 0.26, _mat_blazer, Vector3.ZERO, Vector3(1, 1, 0.92))
-	_cylinder(el, Vector3(0, -0.215, 0), 0.044, 0.047, 0.045, _mat_shirt)  # 袖口
-	var hand := _node(el, Vector3(0, -0.245, 0), "Hand" + tag)
-	_sphere(hand, Vector3(0, -0.030, 0), Vector3(0.033, 0.046, 0.017), _mat_skin)
-	for i in range(4):
-		var fx := -0.021 + float(i) * 0.014
-		_capsule(hand, Vector3(fx, -0.082, -0.002), 0.0072, 0.042, _mat_skin, Vector3(deg_to_rad(-6), 0, deg_to_rad(fx * 260.0)))
-	_capsule(hand, Vector3(side * 0.034, -0.045, -0.010), 0.008, 0.038, _mat_skin, Vector3(deg_to_rad(-18), 0, deg_to_rad(side * 42.0)))
-
-func _build_leg(side: float) -> void:
-	var tag := "L" if side > 0.0 else "R"
-	var hip := _node(_hips, Vector3(side * 0.086, -0.02, 0), "Hip" + tag)
-	_joints["hip" + tag] = hip
-	_capsule(hip, Vector3(0, -0.175, 0), 0.064, 0.42, _mat_skin, Vector3.ZERO, Vector3(1, 1, 0.92))
-	_sphere(hip, Vector3(0, -0.02, 0), Vector3(0.068, 0.075, 0.064), _mat_skin)
-	var knee := _node(hip, Vector3(0, -0.37, 0), "Knee" + tag)
-	_joints["knee" + tag] = knee
-	_sphere(knee, Vector3(0, 0, -0.008), Vector3(0.050, 0.052, 0.048), _mat_skin)
-	_capsule(knee, Vector3(0, -0.085, 0.004), 0.052, 0.22, _mat_skin, Vector3.ZERO, Vector3(0.95, 1, 0.9))  # 小腿肚
-	# 中筒袜
-	_capsule(knee, Vector3(0, -0.245, 0), 0.047, 0.26, _mat_sock, Vector3.ZERO, Vector3(0.95, 1, 0.9))
-	_torus(knee, Vector3(0, -0.145, 0), 0.040, 0.052, _mat_stripe, Vector3(deg_to_rad(90), 0, 0), Vector3(0.95, 0.9, 1))
-	_torus(knee, Vector3(0, -0.168, 0), 0.040, 0.051, _mat_stripe, Vector3(deg_to_rad(90), 0, 0), Vector3(0.95, 0.9, 1))
-	var ank := _node(knee, Vector3(0, -0.36, 0), "Ankle" + tag)
-	_joints["ank" + tag] = ank
-	# 小皮鞋：鞋身+鞋头+低跟+搭扣带
-	_sphere(ank, Vector3(0, -0.052, -0.030), Vector3(0.046, 0.034, 0.098), _mat_shoe)
-	_sphere(ank, Vector3(0, -0.062, -0.105), Vector3(0.042, 0.026, 0.045), _mat_shoe)
-	_sphere(ank, Vector3(0, -0.082, -0.028), Vector3(0.048, 0.012, 0.108), _mat(Color(0.08, 0.05, 0.04), 0.6))
-	_cylinder(ank, Vector3(0, -0.072, 0.048), 0.020, 0.024, 0.036, _mat_shoe)
-	_torus(ank, Vector3(0, -0.028, -0.018), 0.038, 0.048, _mat_shoe, Vector3(deg_to_rad(78), 0, 0), Vector3(1, 1, 0.75))
-
-func _build_skirt() -> void:
-	_skirt = _node(_hips, Vector3(0, 0.095, 0), "Skirt")
-	_cylinder(_skirt, Vector3(0, 0.005, 0), 0.128, 0.134, 0.05, _mat_blazer_dark, Vector3.ZERO, Vector3(1, 1, 0.80))
-	_skirt_mesh = _lathe(_skirt, [
-		[0.218, -0.345], [0.205, -0.30], [0.185, -0.22], [0.162, -0.14],
-		[0.144, -0.07], [0.133, -0.015], [0.130, 0.01],
-	], _mat_skirt, 0.84, 14, 0.045, 3.0)
-	# 裙摆内衬（深色，防止透空）
-	_lathe(_skirt, [[0.205, -0.335], [0.150, -0.10], [0.128, 0.0]], _mat_blazer_dark, 0.84, 14, 0.04)
-
-func _build_head() -> void:
-	_head = _node(_chest, Vector3(0, 0.245, 0), "Head")
-	_joints["head"] = _head
-	_capsule(_head, Vector3(0, -0.035, 0.004), 0.034, 0.11, _mat_skin)  # 脖子
-	var hc := Vector3(0, 0.115, 0)  # 头心，头顶约 1.60
-	_sphere(_head, hc, Vector3(0.104, 0.121, 0.107), _mat_skin)
-	_sphere(_head, hc + Vector3(0, -0.072, -0.028), Vector3(0.068, 0.058, 0.068), _mat_skin)  # 下颌/下巴
-	_sphere(_head, hc + Vector3(-0.102, -0.01, 0.004), Vector3(0.016, 0.028, 0.024), _mat_skin)  # 耳
-	_sphere(_head, hc + Vector3(0.102, -0.01, 0.004), Vector3(0.016, 0.028, 0.024), _mat_skin)
-	# 五官
-	var mat_eye := _mat(Color(0.13, 0.07, 0.05), 0.25)
-	var mat_iris := _mat(Color(0.36, 0.18, 0.09), 0.2)
-	var mat_white := _mat(Color.WHITE, 0.3)
-	for side in [1.0, -1.0]:
-		var eye := _sphere(_head, hc + Vector3(side * 0.043, -0.002, -0.100), Vector3(0.019, 0.028, 0.009), mat_eye)
-		_eyes.append(eye)
-		_sphere(_head, hc + Vector3(side * 0.043, -0.005, -0.107), Vector3(0.011, 0.018, 0.005), mat_iris)
-		_sphere(_head, hc + Vector3(side * 0.037, 0.006, -0.110), Vector3.ONE * 0.005, mat_white)
-		# 上眼睑线
-		_sphere(_head, hc + Vector3(side * 0.044, 0.026, -0.099), Vector3(0.022, 0.006, 0.007), mat_eye, Vector3(0, 0, deg_to_rad(side * -9.0)))
-		# 眉毛
-		_capsule(_head, hc + Vector3(side * 0.045, 0.056, -0.096), 0.0045, 0.042, _mat_hair, Vector3(0, deg_to_rad(side * -18.0), deg_to_rad(90.0 + side * 10.0)))
-		# 腮红
-		var blush_mat := _mat(Color(1.0, 0.55, 0.55, 0.38), 0.9)
-		blush_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		_sphere(_head, hc + Vector3(side * 0.066, -0.036, -0.082), Vector3(0.024, 0.013, 0.008), blush_mat, Vector3(0, deg_to_rad(side * 34.0), 0))
-	_sphere(_head, hc + Vector3(0, -0.026, -0.106), Vector3(0.008, 0.012, 0.008), _mat(Color(0.96, 0.76, 0.64), 0.6))  # 鼻
-	_mouth = _sphere(_head, hc + Vector3(0, -0.060, -0.098), Vector3(0.016, 0.007, 0.006), _mat(Color(0.82, 0.36, 0.38), 0.45))
-
-	# ---- 头发：发帽 + 刘海（所有发型共用）
-	_sphere(_head, hc + Vector3(0, 0.028, 0.026), Vector3(0.118, 0.130, 0.119), _mat_hair)
-	_sphere(_head, hc + Vector3(0, 0.088, -0.048), Vector3(0.112, 0.068, 0.078), _mat_hair)  # 刘海主体
-	for i in range(5):  # 刘海发梢
-		var fx := -0.072 + float(i) * 0.036
-		var dip := 0.010 * (1.0 - absf(float(i) - 2.0) / 2.5)
-		_sphere(_head, hc + Vector3(fx, 0.070 - dip, -0.094), Vector3(0.021, 0.034, 0.018), _mat_hair, Vector3(deg_to_rad(10), 0, deg_to_rad(fx * 90.0)))
-	# 头顶高光发束
-	_sphere(_head, hc + Vector3(-0.035, 0.128, -0.010), Vector3(0.055, 0.030, 0.075), _mat_hair_light, Vector3(deg_to_rad(-12), 0, deg_to_rad(18)))
-
-	for g in range(3):
-		_hair_groups.append(_node(_head, Vector3.ZERO, "HairStyle%d" % g))
-	# 0 披发：两侧鬓发 + 背后长发链（弹簧）
-	for side in [1.0, -1.0]:
-		_sphere(_hair_groups[0], hc + Vector3(side * 0.108, -0.10, -0.018), Vector3(0.034, 0.17, 0.046), _mat_hair, Vector3(deg_to_rad(4), 0, deg_to_rad(side * 5.0)))
-		_sphere(_hair_groups[0], hc + Vector3(side * 0.112, -0.28, 0.0), Vector3(0.028, 0.13, 0.038), _mat_hair, Vector3(0, 0, deg_to_rad(side * 3.0)))
-	_make_chain(_hair_groups[0], hc + Vector3(0, 0.10, 0.085), Vector3(deg_to_rad(-7), 0, 0), 4, 0.155,
-		[Vector3(0.125, 0.13, 0.052), Vector3(0.120, 0.13, 0.048), Vector3(0.108, 0.12, 0.042), Vector3(0.082, 0.11, 0.034)], 0.0)
-	# 1 双马尾
-	for side in [1.0, -1.0]:
-		_sphere(_hair_groups[1], hc + Vector3(side * 0.112, 0.085, 0.018), Vector3.ONE * 0.030, _mat_bow)  # 发圈
-		_sphere(_hair_groups[1], hc + Vector3(side * 0.104, -0.06, -0.020), Vector3(0.028, 0.11, 0.038), _mat_hair)
-		_make_chain(_hair_groups[1], hc + Vector3(side * 0.118, 0.085, 0.022), Vector3(deg_to_rad(-4), 0, deg_to_rad(side * 16.0)), 4, 0.14,
-			[Vector3(0.052, 0.105, 0.052), Vector3(0.048, 0.10, 0.048), Vector3(0.040, 0.095, 0.040), Vector3(0.028, 0.085, 0.028)], side)
-	# 2 单马尾
-	_sphere(_hair_groups[2], hc + Vector3(0, 0.135, 0.082), Vector3.ONE * 0.032, _mat_bow)
-	for side in [1.0, -1.0]:
-		_sphere(_hair_groups[2], hc + Vector3(side * 0.106, -0.07, -0.016), Vector3(0.028, 0.12, 0.038), _mat_hair)
-	_make_chain(_hair_groups[2], hc + Vector3(0, 0.135, 0.088), Vector3(deg_to_rad(-20), 0, 0), 4, 0.145,
-		[Vector3(0.058, 0.11, 0.058), Vector3(0.052, 0.105, 0.052), Vector3(0.044, 0.10, 0.044), Vector3(0.030, 0.09, 0.030)], 0.0)
-	_apply_hairstyle(0)
-
-## 头发弹簧链：每节一个关节 + 拉长球发束，rest 为静止姿态。
-func _make_chain(parent: Node3D, root_pos: Vector3, rest_rot: Vector3, count: int, seg_len: float, radii: Array, side: float) -> void:
-	var cur := _node(parent, root_pos)
-	cur.rotation = rest_rot
-	for i in range(count):
-		var r: Vector3 = radii[i]
-		_capsule(cur, Vector3(0, -seg_len * 0.5, 0), r.x * 0.90, seg_len + r.x * 1.1, _mat_hair, Vector3.ZERO, Vector3(1, 1, r.z / r.x))
-		_sphere(cur, Vector3(0, -seg_len * 0.52, 0), Vector3(r.x, minf(r.y, seg_len * 0.60), r.z), _mat_hair)
-		_spring_chains.append({
-			"node": cur, "rest": cur.rotation, "vel": Vector3.ZERO,
-			"stiff": 42.0 - float(i) * 7.0, "phase": float(i) * 0.9 + side * 1.7,
-			"group": parent,
-		})
-		if i < count - 1:
-			var nxt := _node(cur, Vector3(0, -seg_len, 0))
-			nxt.rotation = Vector3(deg_to_rad(-2.5), 0, deg_to_rad(side * 2.0))
-			cur = nxt
-
-# ---------------------------------------------------------------- 外观接口
-func set_outfit(index: int) -> void:
-	_outfit = clampi(index, 0, 2)
-	_apply_outfit(_outfit)
-
 func _apply_outfit(index: int) -> void:
+	if _mats.is_empty():
+		return
+	var blazer: StandardMaterial3D = _mats.get("Blazer")
+	var dark: StandardMaterial3D = _mats.get("BlazerDark")
+	var bow: StandardMaterial3D = _mats.get("Bow")
+	var stripe: StandardMaterial3D = _mats.get("Stripe")
+	var skirt: StandardMaterial3D = _mats.get("Skirt")
 	match index:
 		0:  # 深蓝经典
-			_mat_blazer.albedo_color = Color(0.10, 0.14, 0.32)
-			_mat_blazer_dark.albedo_color = Color(0.07, 0.10, 0.24)
-			_mat_bow.albedo_color = Color(0.78, 0.10, 0.16)
-			_mat_stripe.albedo_color = Color(0.10, 0.14, 0.32)
-			_mat_skirt.albedo_texture = _plaid_texture(Color(0.13, 0.17, 0.38), Color(0.30, 0.36, 0.62), Color(0.08, 0.11, 0.28), Color(0.80, 0.14, 0.20))
+			blazer.albedo_color = Color(0.10, 0.14, 0.32)
+			dark.albedo_color = Color(0.07, 0.10, 0.24)
+			bow.albedo_color = Color(0.78, 0.10, 0.16)
+			stripe.albedo_color = Color(0.10, 0.14, 0.32)
+			skirt.albedo_color = Color.WHITE
+			skirt.albedo_texture = _plaid_texture(Color(0.13, 0.17, 0.38), Color(0.30, 0.36, 0.62), Color(0.08, 0.11, 0.28), Color(0.80, 0.14, 0.20))
 		1:  # 灰西装 + 红格裙
-			_mat_blazer.albedo_color = Color(0.42, 0.43, 0.47)
-			_mat_blazer_dark.albedo_color = Color(0.32, 0.33, 0.37)
-			_mat_bow.albedo_color = Color(0.78, 0.10, 0.16)
-			_mat_stripe.albedo_color = Color(0.62, 0.12, 0.16)
-			_mat_skirt.albedo_texture = _plaid_texture(Color(0.55, 0.12, 0.16), Color(0.75, 0.30, 0.30), Color(0.38, 0.08, 0.12), Color(0.16, 0.16, 0.20))
+			blazer.albedo_color = Color(0.42, 0.43, 0.47)
+			dark.albedo_color = Color(0.32, 0.33, 0.37)
+			bow.albedo_color = Color(0.78, 0.10, 0.16)
+			stripe.albedo_color = Color(0.62, 0.12, 0.16)
+			skirt.albedo_color = Color.WHITE
+			skirt.albedo_texture = _plaid_texture(Color(0.55, 0.12, 0.16), Color(0.75, 0.30, 0.30), Color(0.38, 0.08, 0.12), Color(0.16, 0.16, 0.20))
 		2:  # 黑西装 + 蓝格裙
-			_mat_blazer.albedo_color = Color(0.09, 0.09, 0.11)
-			_mat_blazer_dark.albedo_color = Color(0.05, 0.05, 0.07)
-			_mat_bow.albedo_color = Color(0.16, 0.30, 0.72)
-			_mat_stripe.albedo_color = Color(0.16, 0.30, 0.72)
-			_mat_skirt.albedo_texture = _plaid_texture(Color(0.14, 0.26, 0.58), Color(0.34, 0.50, 0.82), Color(0.09, 0.17, 0.42), Color(0.92, 0.94, 0.98))
+			blazer.albedo_color = Color(0.09, 0.09, 0.11)
+			dark.albedo_color = Color(0.05, 0.05, 0.07)
+			bow.albedo_color = Color(0.16, 0.30, 0.72)
+			stripe.albedo_color = Color(0.16, 0.30, 0.72)
+			skirt.albedo_color = Color.WHITE
+			skirt.albedo_texture = _plaid_texture(Color(0.14, 0.26, 0.58), Color(0.34, 0.50, 0.82), Color(0.09, 0.17, 0.42), Color(0.92, 0.94, 0.98))
 
 func set_hairstyle(index: int) -> void:
 	_hairstyle = clampi(index, 0, 2)
 	_apply_hairstyle(_hairstyle)
 
 func _apply_hairstyle(index: int) -> void:
-	for i in range(_hair_groups.size()):
-		(_hair_groups[i] as Node3D).visible = i == index
+	var groups := {
+		0: ["HairStyle0", "HairBack"],
+		1: ["HairStyle1", "TwinTails", "TwinTies"],
+		2: ["HairStyle2", "PonyTail", "PonyTie"],
+	}
+	for g in groups.keys():
+		for node_name in groups[g]:
+			if _meshes.has(node_name):
+				(_meshes[node_name] as MeshInstance3D).visible = g == index
 
 func set_look_target(world_pos: Vector3) -> void:
 	_look_target = world_pos
@@ -717,21 +478,78 @@ func _action_pose(t: float) -> Dictionary:
 			return _keys(t, [[0.0, {}], [0.22, crouch], [0.52, air], [0.82, crouch], [1.05, {}]])
 	return _idle_pose()
 
+func _rot_bone(bone_name: String, r: Basis) -> void:
+	if not _bone_idx.has(bone_name):
+		return
+	# Godot bone pose 是绝对局部变换：local = Bp^-1 * R * Bp * Bl
+	var bl: Basis = _bone_rest_local[bone_name]
+	var bp: Basis = _bone_parent_global[bone_name]
+	var p := bp.inverse() * r * bp * bl
+	_skel.set_bone_pose_rotation(_bone_idx[bone_name], p.get_rotation_quaternion())
+
+## 旧姿态角度（面朝 -Z 约定）-> 模型空间（面朝 +Z）镜像旋转
+func _mirror_euler(e: Vector3) -> Basis:
+	return Basis.from_euler(Vector3(deg_to_rad(-e.x), deg_to_rad(-e.y), deg_to_rad(e.z)))
+
 func _apply_pose(p: Dictionary) -> void:
-	_hips.position = p["hips_pos"]
-	_model.rotation.y = deg_to_rad(float(p["yaw"]))
-	for key in ["hips", "spine", "chest", "head", "shL", "shR", "elL", "elR", "hipL", "hipR", "kneeL", "kneeR", "ankL", "ankR"]:
-		var n: Node3D = _joints[key]
-		var e: Vector3 = p[key]
-		n.rotation = Vector3(deg_to_rad(e.x), deg_to_rad(e.y), deg_to_rad(e.z))
-	var flare := float(p["skirt_flare"])
-	_skirt_mesh.scale = Vector3(flare, 1.0, flare)
+	_model.rotation.y = PI + deg_to_rad(float(p["yaw"]))
+	# 骨盆位置：hips_pos.x/z 为相对静止的偏移（z 正=向后），y 为绝对高度
+	var hp: Vector3 = p["hips_pos"]
+	var delta := Vector3(hp.x, hp.y - HIP_Y, -hp.z)
+	var pelvis: int = _bone_idx["pelvis"]
+	_skel.set_bone_pose_position(pelvis, _pelvis_rest_pos + _pelvis_parent_basis.inverse() * delta)
+	_rot_bone("pelvis", _mirror_euler(p["hips"]))
+	var spine: Vector3 = p["spine"]
+	_rot_bone("spine_01", _mirror_euler(spine * 0.55))
+	_rot_bone("spine_02", _mirror_euler(spine * 0.45))
+	_rot_bone("spine_03", _mirror_euler(p["chest"]))
+	var head: Vector3 = p["head"]
+	_rot_bone("neck_01", _mirror_euler(head * 0.35))
+	_rot_bone("Head", _mirror_euler(head * 0.65))
+	for side in ["L", "R"]:
+		var sgn := 1.0 if side == "L" else -1.0
+		var suf := "_l" if side == "L" else "_r"
+		var sh: Vector3 = p["sh" + side]
+		var el: Vector3 = p["el" + side]
+		# T-pose 手臂水平：肩部 z 角以垂臂为 0，换算到模型空间需 ∓90°
+		var sh_r := Basis(Vector3.RIGHT, deg_to_rad(-sh.x)) \
+			* Basis(Vector3.UP, deg_to_rad(-sh.y)) \
+			* Basis(Vector3.BACK, deg_to_rad(sh.z - sgn * 90.0))
+		_rot_bone("upperarm" + suf, sh_r)
+		_rot_bone("clavicle" + suf, Basis(Vector3.BACK, deg_to_rad((sh.z - sgn * 8.0) * 0.16)))
+		# 肘：x 为前屈（绕 Y），z 为侧弯（绕 Z）
+		var el_r := Basis(Vector3.BACK, deg_to_rad(el.z)) \
+			* Basis(Vector3.UP, deg_to_rad(-sgn * el.x))
+		_rot_bone("lowerarm" + suf, el_r)
+		_rot_bone("thigh" + suf, _mirror_euler(p["hip" + side]))
+		_rot_bone("calf" + suf, _mirror_euler(p["knee" + side]))
+		_rot_bone("foot" + suf, _mirror_euler(p["ank" + side]))
 	_happy = float(p["happy"])
-	for eye in _eyes:
-		var e := eye as MeshInstance3D
-		e.scale = Vector3(0.019, 0.028 * (1.0 - _happy * 0.55), 0.009)
-	if _mouth:
-		_mouth.scale = Vector3(0.016 + _happy * 0.007, 0.007 + _happy * 0.006, 0.006)
+	_apply_fingers()
+	_apply_skirt_bones(float(p["skirt_flare"]))
+
+func _apply_fingers() -> void:
+	var curl := 7.0 + _happy * 26.0
+	if _action_name in ["clap", "heart", "point"]:
+		curl += 18.0
+	for suf in ["_l", "_r"]:
+		var sgn := 1.0 if suf == "_l" else -1.0
+		for finger in ["index", "middle", "ring", "pinky"]:
+			for seg_i in range(1, 4):
+				var amt: float = curl * [1.0, 0.85, 0.6][seg_i - 1]
+				if _action_name == "point" and finger == "index":
+					amt = 2.0
+				_rot_bone("%s_0%d%s" % [finger, seg_i, suf],
+					Basis(Vector3.BACK, deg_to_rad(-sgn * amt)))
+
+func _apply_skirt_bones(flare: float) -> void:
+	var sway: Vector3 = _skirt_spring["rot"]
+	var sway_r := _mirror_euler(Vector3(rad_to_deg(sway.x), 0, rad_to_deg(sway.z)))
+	for k in range(8):
+		var a := float(k) / 8.0 * TAU
+		var axis := Vector3(cos(a), 0, -sin(a))
+		var flare_r := Basis(axis, -(flare - 1.0) * 0.85)
+		_rot_bone("skirt_%d" % k, sway_r * flare_r)
 
 # ---------------------------------------------------------------- 主循环
 func _process(dt: float) -> void:
@@ -784,31 +602,43 @@ func _update_springs(dt: float) -> void:
 	var steps := clampi(int(ceil(dt / (1.0 / 60.0))), 1, 14)
 	for _step in range(steps):
 		_update_springs_step(dt / float(steps))
+	# 把弹簧状态写到骨骼
+	_apply_skirt_bones(float(_pose.get("skirt_flare", 1.0)))
+	for sp in _tail_springs:
+		if int(sp["style"]) != _hairstyle:
+			continue
+		var rot: Vector3 = sp["rot"]
+		var bones: Array = sp["bones"]
+		for i in range(bones.size()):
+			var amt := 0.45 + 0.38 * float(i)
+			_rot_bone(bones[i], _mirror_euler(Vector3(rad_to_deg(rot.x * amt), 0, rad_to_deg(rot.z * amt))))
 
 func _update_springs_step(dt: float) -> void:
 	var local_vel := global_transform.basis.inverse() * _vel
 	var sway := sin(_walk_phase) * clampf(move_speed, 0.0, 3.0) * 0.02
 	# 裙摆弹簧
 	var skirt_target := Vector3(
-		clampf(local_vel.z * 0.055, -0.30, 0.30) + sway * 0.4 + _sit_blend * 0.68,
+		clampf(local_vel.z * 0.055, -0.30, 0.30) + sway * 0.4 + _sit_blend * 1.0,
 		0.0,
 		clampf(-local_vel.x * 0.055, -0.30, 0.30) + sway)
-	_skirt_vel = (_skirt_vel + ((skirt_target - _skirt_rot) * 55.0 - _skirt_vel * 7.5) * dt).limit_length(14.0)
-	_skirt_rot += _skirt_vel * dt
-	_skirt.rotation = _skirt_rot
-	# 头发链弹簧（仅当前发型）
-	var active_group: Node3D = _hair_groups[_hairstyle]
-	for c in _spring_chains:
-		if c["group"] != active_group:
+	var srot: Vector3 = _skirt_spring["rot"]
+	var svel: Vector3 = _skirt_spring["vel"]
+	svel = (svel + ((skirt_target - srot) * 55.0 - svel * 7.5) * dt).limit_length(14.0)
+	srot += svel * dt
+	_skirt_spring["rot"] = srot
+	_skirt_spring["vel"] = svel
+	# 发尾弹簧（仅当前发型）
+	for sp in _tail_springs:
+		if int(sp["style"]) != _hairstyle:
 			continue
-		var node: Node3D = c["node"]
-		var rest: Vector3 = c["rest"]
-		var idle_sway := sin(_time * 1.7 + float(c["phase"])) * 0.018
-		var want := rest + Vector3(
-			clampf(local_vel.z * 0.045, -0.28, 0.28) + idle_sway,
+		var idle_sway := sin(_time * 1.7 + float(sp["phase"])) * 0.020
+		var want := Vector3(
+			clampf(local_vel.z * 0.050, -0.30, 0.30) + idle_sway,
 			0.0,
-			clampf(-local_vel.x * 0.045, -0.28, 0.28) + idle_sway * 0.7)
-		var vel: Vector3 = c["vel"]
-		vel = (vel + ((want - node.rotation) * float(c["stiff"]) - vel * 6.5) * dt).limit_length(14.0)
-		c["vel"] = vel
-		node.rotation += vel * dt
+			clampf(-local_vel.x * 0.050, -0.30, 0.30) + idle_sway * 0.7)
+		var rot: Vector3 = sp["rot"]
+		var vel: Vector3 = sp["vel"]
+		vel = (vel + ((want - rot) * float(sp["stiff"]) - vel * 6.5) * dt).limit_length(14.0)
+		rot += vel * dt
+		sp["rot"] = rot
+		sp["vel"] = vel

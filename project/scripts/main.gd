@@ -13,20 +13,26 @@ var cat: RoomCat
 var camera: Camera3D
 
 var settings := {
-    "quality": 1, "outfit": 0, "hairstyle": 0, "theme": 0, "weather": 0,
+    "settings_version": 1,
+    "quality": 2, "outfit": 0, "hairstyle": 0, "theme": 0, "weather": 0,
     "daytime": true, "lamp": true, "curtains": true, "cat": true,
     "guide_done": false, "music_path": "", "music_volume": 0.8,
     "tv_volume": 0.9, "video_index": 0, "first_person": false,
+    "joy_sens": 1, "cam_sens": 1,
+    "hud_layout": {},  # 自定义布局：控件名 -> {cx, cy, scale, alpha}（中心点相对坐标）
 }
 
 var char_pos := Vector3(-0.95, 0.0, 2.0)
 var vel_y := 0.0
 var grounded := true
-var cam_yaw := -0.32          # 0 = 朝 -Z（图片墙）
+var cam_yaw := -0.32          # 0 = 朝 -Z（图片墙）；实际值（阻尼后）
 var cam_pitch := 0.03
+var cam_yaw_target := -0.32   # 拖动直接改目标角，实际角快速阻尼跟随（跟手不飘）
+var cam_pitch_target := 0.03
 var first_person := false
 var sitting := false
-var move_input := Vector2.ZERO
+var move_input := Vector2.ZERO   # 摇杆原始输入（-1..1，y 向下为正）
+var move_vel := Vector3.ZERO     # 水平速度（加减速平滑后）
 var joy_touch_id := -1
 var look_touch_id := -1
 var look_last := Vector2.ZERO
@@ -54,6 +60,21 @@ var music_path := ""
 var ui_layer: CanvasLayer
 var joy_base: Control
 var joy_knob: Control
+var joy_home_pos := Vector2(54, 476)
+var menu_panel: PanelContainer
+var hud_buttons := {}   # 名称 -> Button（布局/测试用）
+var safe_insets := Vector4.ZERO  # 左/上/右/下 安全区内边距（视口坐标）
+var hud_base_sizes := {}   # 控件名 -> 默认尺寸（自定义缩放基准）
+var layout_editing := false
+var layout_backup := {}
+var layout_selected := ""
+var layout_drag_offset := Vector2.ZERO
+var layout_dragging := false
+var layout_bar: PanelContainer
+var layout_selected_label: Label
+var layout_size_slider: HSlider
+var layout_alpha_slider: HSlider
+var layout_highlight: Panel
 var interact_btn: Button
 var toast_label: Label
 var action_panel: PanelContainer
@@ -73,10 +94,10 @@ var hud_controls: Array = []
 
 const GUIDE_STEPS := [
     "欢迎来到图片墙小房间！\n左手摇杆走动，右手拖动转视角。",
-    "点「动作」可以挥手、比心、跳舞等；走近沙发、台灯、电视、猫会出现互动按钮。",
-    "点墙上的画可以放大看原图；点「换图」从相册选照片挂上墙（可多选）。",
+    "右下大按钮跳跃，旁边蹲下；点「动作」可以挥手、比心、跳舞等；走近沙发、台灯、电视、猫会出现互动按钮。",
+    "点墙上的画可以放大看原图；点右上角「菜单」→「换图」从相册选照片挂上墙（可多选）。",
     "点电视或走近电视打开遥控器，可以换自己的视频、上下集切换。",
-    "点「设置」可以换装、换发型、换房间主题、天气和画质。祝玩得开心！",
+    "「菜单」→「设置」可以换装、换发型、换房间主题、天气、画质、灵敏度，还能拖动调整按钮布局。祝玩得开心！",
 ]
 const ACTIONS := [
     ["wave", "挥手"], ["heart", "比心"], ["dance", "跳舞"], ["spin", "转圈"],
@@ -145,15 +166,32 @@ func build_world() -> void:
 
 # ---------------- 设置持久化 ----------------
 func load_settings() -> void:
+    var migrated := false
     if FileAccess.file_exists(SETTINGS_PATH):
         var f := FileAccess.open(SETTINGS_PATH, FileAccess.READ)
         var data = JSON.parse_string(f.get_as_text())
         if data is Dictionary:
             for k in data.keys():
                 settings[k] = data[k]
+            # 一次性迁移：旧版默认 quality=1（0.85 渲染比例）导致画面糊，
+            # 无 settings_version 的旧存档把 quality=1 提升到 2（高清全分辨率）。
+            # 用户之后手动改回均衡不会再被迁移（version 已写入）。
+            if not data.has("settings_version"):
+                if int(settings.quality) == 1:
+                    settings.quality = 2
+                settings.settings_version = 1
+                migrated = true
+    # 数值钳制，防止旧存档/手改 JSON 让设置行越界
+    settings.quality = clampi(int(settings.quality), 0, 2)
+    settings.joy_sens = clampi(int(settings.get("joy_sens", 1)), 0, 2)
+    settings.cam_sens = clampi(int(settings.get("cam_sens", 1)), 0, 2)
+    if not (settings.get("hud_layout") is Dictionary):
+        settings.hud_layout = {}
     first_person = bool(settings.first_person)
     music_path = str(settings.music_path)
     video_index = int(settings.video_index)
+    if migrated:
+        save_settings()
 
 func save_settings() -> void:
     settings.first_person = first_person
@@ -176,17 +214,23 @@ func apply_all_settings() -> void:
     apply_weather_audio()
 
 func apply_quality(q: int) -> void:
+    # 兼容 GL Compatibility 与 Mobile 渲染器：只用 Viewport 级 MSAA/渲染比例
+    # 和 RenderingServer 阴影图集尺寸（两种渲染器都支持；Mobile 下 MSAA 为
+    # 硬件 MSAA，阴影图集同理生效）。不用 TAA/SSR 等 Forward+ 专属项。
     var vp := get_viewport()
     match q:
-        0:
+        0:  # 流畅
             vp.scaling_3d_scale = 0.65
             vp.msaa_3d = Viewport.MSAA_DISABLED
-        1:
+            RenderingServer.directional_shadow_atlas_set_size(1024, false)
+        1:  # 均衡
             vp.scaling_3d_scale = 0.85
             vp.msaa_3d = Viewport.MSAA_2X
-        _:
+            RenderingServer.directional_shadow_atlas_set_size(2048, false)
+        _:  # 高清（默认）：全分辨率 + MSAA 4x + 大阴影图集
             vp.scaling_3d_scale = 1.0
             vp.msaa_3d = Viewport.MSAA_4X
+            RenderingServer.directional_shadow_atlas_set_size(4096, false)
 
 func apply_weather_audio() -> void:
     var w := int(settings.weather)
@@ -206,35 +250,71 @@ func apply_weather_audio() -> void:
 
 # ---------------- 移动与相机 ----------------
 func _process(delta: float) -> void:
+    if layout_editing:
+        update_layout_highlight()
     update_movement(delta)
     update_camera(delta)
     update_interact_button()
     update_tv(delta)
 
+# 摇杆灵敏度档位：[死区, 非线性曲线指数]。满推永远能跑满，
+# 低档只是小/中推更细腻（指数大），高档更跟手（指数小、死区小）。
+const JOY_SENS := [[0.16, 2.0], [0.12, 1.6], [0.08, 1.25]]
+const CAM_SENS := [0.65, 1.0, 1.45]
+const WALK_SPEED := 1.4
+const RUN_SPEED := 2.8
+
+## 摇杆原始输入 -> 整形后输入：死区重映射 + 非线性曲线，方向不变。
+## 整形后模长 s：速度 = RUN_SPEED * s（小推慢走、约七成推=走、满推=跑）。
+func shaped_joy_input(raw: Vector2) -> Vector2:
+    var mag := raw.length()
+    if mag < 0.001:
+        return Vector2.ZERO
+    var cfg: Array = JOY_SENS[clampi(int(settings.joy_sens), 0, 2)]
+    var dead: float = cfg[0]
+    if mag <= dead:
+        return Vector2.ZERO
+    var t := clampf((mag - dead) / (1.0 - dead), 0.0, 1.0)
+    var shaped := pow(t, float(cfg[1]))
+    return raw / mag * shaped
+
 func update_movement(delta: float) -> void:
     if sitting:
+        move_vel = Vector3.ZERO
         character.move_speed = 0.0
         character.grounded = true
         return
-    var input_vec := move_input
-    # 键盘（桌面调试）
+    var shaped := shaped_joy_input(move_input)
+    # 键盘（桌面调试）：模长 1 = 跑，与摇杆同一套速度/转身手感
     var kb := Vector2(
         Input.get_axis("ui_left", "ui_right"),
         Input.get_axis("ui_up", "ui_down"))
     if kb.length() > 0.1:
-        input_vec = kb
-    var speed := 0.0
-    if input_vec.length() > 0.12 and not character.is_busy():
-        var run := input_vec.length() > 0.88
-        speed = 3.4 if run else 1.7
-        var fwd := Vector3(-sin(cam_yaw), 0, -cos(cam_yaw))
-        var right := Vector3(cos(cam_yaw), 0, -sin(cam_yaw))
-        var dir := (right * input_vec.x + fwd * -input_vec.y)
-        if dir.length() > 0.001:
-            dir = dir.normalized()
-            char_pos += dir * speed * delta
-            var target_yaw := atan2(-dir.x, -dir.z)
-            character.rotation.y = lerp_angle(character.rotation.y, target_yaw, min(1.0, delta * 10.0))
+        shaped = kb.limit_length(1.0)
+    # 方向以镜头朝向为基准：推上=朝镜头前方走，推右=朝镜头右方走。
+    # 用阻尼后的实际镜头角（屏幕上看到的方向），转镜头后方向不乱。
+    var fwd := Vector3(-sin(cam_yaw), 0, -cos(cam_yaw))
+    var right := Vector3(cos(cam_yaw), 0, -sin(cam_yaw))
+    var target_vel := (right * shaped.x + fwd * -shaped.y) * RUN_SPEED
+    # 起步/转向/停步加减速：向量 move_toward，响应快但不瞬移/不滑冰。
+    # 有输入加速 14（约 0.2s 到满速），松手减速 18（滑停约 0.22m，短而稳）。
+    var rate := 14.0 if shaped.length() > 0.01 else 18.0
+    move_vel = move_vel.move_toward(target_vel, rate * delta)
+    if move_vel.length() < 0.02 and shaped.length() <= 0.01:
+        move_vel = Vector3.ZERO
+    char_pos += move_vel * delta
+    # 转身：朝实际速度方向平滑转，限速 10 rad/s 防瞬转抽搐，
+    # 小角度直接贴合防抖，低速不转（停步保持朝向）。
+    var speed := move_vel.length()
+    if speed > 0.15:
+        var target_yaw := atan2(-move_vel.x, -move_vel.z)
+        var diff := wrapf(target_yaw - character.rotation.y, -PI, PI)
+        if absf(diff) < 0.01:
+            character.rotation.y = target_yaw
+        else:
+            var w := 1.0 - exp(-12.0 * delta)
+            var step := clampf(diff * w, -10.0 * delta, 10.0 * delta)
+            character.rotation.y += step
     # 重力/跳跃
     if not grounded or char_pos.y > 0.0:
         vel_y -= 9.8 * delta
@@ -243,20 +323,73 @@ func update_movement(delta: float) -> void:
             char_pos.y = 0.0
             vel_y = 0.0
             grounded = true
-    # 房间边界
-    var b: Rect2 = room.room_bounds
-    char_pos.x = clamp(char_pos.x, b.position.x, b.position.x + b.size.x)
-    char_pos.z = clamp(char_pos.z, b.position.y, b.position.y + b.size.y)
-    # 沙发简单避让（坐下时除外）
-    var sofa_xz := Vector2(room.sofa_pos.x, room.sofa_pos.z)
-    var d := Vector2(char_pos.x, char_pos.z) - sofa_xz
-    if d.length() < 0.85 and d.length() > 0.001:
-        var pushed := sofa_xz + d.normalized() * 0.85
-        char_pos.x = pushed.x
-        char_pos.z = pushed.y
+    resolve_collisions()
     character.position = char_pos
     character.move_speed = speed if grounded else 0.0
     character.grounded = grounded
+
+# 家具碰撞体（XZ 平面，坐标与 room.gd 摆位一致）：
+# AABB: [min_x, min_z, max_x, max_z]；圆: [cx, cz, r]。人物半径 0.22。
+const CHAR_RADIUS := 0.22
+const OBSTACLE_BOXES := [
+    [-0.05, -1.42, 0.95, 1.42],    # 三人沙发（中心 x0.45，长轴沿 z）
+    [1.46, -0.64, 2.10, 0.64],     # 茶几
+    [2.94, -1.48, 3.50, 1.48],     # 电视柜
+    [-3.50, 1.02, -3.08, 2.46],    # 书架（西墙）
+    [-1.95, 2.58, -0.05, 2.80],    # 窗下暖气片
+]
+const OBSTACLE_CIRCLES := [
+    [0.45, 1.68, 0.34],            # 圆边几
+    [2.42, 2.02, 0.62],            # 单人扶手椅（斜放，圆近似）
+    [-0.62, -1.88, 0.20],          # 落地灯
+    [-0.28, 1.05, 0.30],           # 收纳篮
+    [3.14, -1.78, 0.24],           # 音响（北）
+    [3.14, 1.78, 0.24],            # 音响（南）
+    [-3.02, -2.28, 0.34],          # 西北绿植
+    [3.02, -2.30, 0.30],           # 东北绿植
+    [1.02, 2.38, 0.26],            # 窗边绿植
+    [-3.05, -0.95, 0.22],          # 西墙绿植
+]
+
+## 碰撞解算：逐轴/最近点推出，沿墙/沿家具滑动而非卡死；
+## 多个障碍迭代两遍解墙角夹角，最后钳房间边界兜底脱困。
+func resolve_collisions() -> void:
+    var p := Vector2(char_pos.x, char_pos.z)
+    for _pass in 2:
+        for b in OBSTACLE_BOXES:
+            var closest := Vector2(clampf(p.x, b[0], b[2]), clampf(p.y, b[1], b[3]))
+            var d := p - closest
+            var dist := d.length()
+            if dist >= CHAR_RADIUS:
+                continue
+            if dist > 0.0001:
+                p = closest + d / dist * CHAR_RADIUS
+            else:
+                # 中心已进盒内：从穿透最浅的一边推出
+                var pushes := [
+                    [p.x - b[0], Vector2(b[0] - CHAR_RADIUS, p.y)],
+                    [b[2] - p.x, Vector2(b[2] + CHAR_RADIUS, p.y)],
+                    [p.y - b[1], Vector2(p.x, b[1] - CHAR_RADIUS)],
+                    [b[3] - p.y, Vector2(p.x, b[3] + CHAR_RADIUS)],
+                ]
+                pushes.sort_custom(func(a, c): return a[0] < c[0])
+                p = pushes[0][1]
+        for c in OBSTACLE_CIRCLES:
+            var center := Vector2(c[0], c[1])
+            var d := p - center
+            var min_dist: float = c[2] + CHAR_RADIUS
+            var dist := d.length()
+            if dist >= min_dist:
+                continue
+            if dist > 0.0001:
+                p = center + d / dist * min_dist
+            else:
+                p = center + Vector2(min_dist, 0)
+    var bnd: Rect2 = room.room_bounds
+    p.x = clampf(p.x, bnd.position.x, bnd.position.x + bnd.size.x)
+    p.y = clampf(p.y, bnd.position.y, bnd.position.y + bnd.size.y)
+    char_pos.x = p.x
+    char_pos.z = p.y
 
 func do_jump() -> void:
     if sitting or not grounded:
@@ -266,6 +399,11 @@ func do_jump() -> void:
     character.play_action("jump")
 
 func update_camera(delta: float) -> void:
+    # 镜头角阻尼：拖动改目标角，实际角以约 20/s 指数跟随，
+    # 跟手（延迟 <50ms）但滤掉手指抖动，不飘。
+    var w := 1.0 - exp(-20.0 * delta)
+    cam_yaw = lerp_angle(cam_yaw, cam_yaw_target, w)
+    cam_pitch = lerpf(cam_pitch, cam_pitch_target, w)
     var head_h := 1.18 if sitting else 1.52
     if first_person:
         character.visible = false
@@ -275,30 +413,56 @@ func update_camera(delta: float) -> void:
         camera.position = eye
         camera.rotation = Vector3(cam_pitch, cam_yaw, 0)
         return
-    character.visible = true
-    var target: Vector3 = character.position + Vector3(0, 1.42, 0)
-    var dist := 2.3 if sitting else 2.65
+    # 第三人称（参照对局手感）：距离约 2.4m、镜头略高于人物、
+    # 注视点抬高使人物落在画面偏下，不挡前方视野。
+    var target: Vector3 = character.position + Vector3(0, 1.38, 0)
+    var dist := 2.1 if sitting else 2.45
     var offset := Vector3(
         sin(cam_yaw) * cos(cam_pitch),
-        -sin(cam_pitch) + 0.16,
+        -sin(cam_pitch) + 0.22,
         cos(cam_yaw) * cos(cam_pitch)) * dist
     var desired := target + offset
-    desired.x = clamp(desired.x, -3.35, 3.35)
-    desired.y = clamp(desired.y, 0.45, 2.62)
-    desired.z = clamp(desired.z, -2.65, 2.65)
+    # 镜头不穿墙：钳在房间内（贴墙时沿墙滑、距离自动缩短）
+    desired.x = clampf(desired.x, -3.32, 3.32)
+    desired.y = clampf(desired.y, 0.40, 2.68)
+    desired.z = clampf(desired.z, -2.62, 2.62)
     if camera.position == Vector3.ZERO:
         camera.position = desired
     else:
-        camera.position = camera.position.lerp(desired, min(1.0, delta * 7.0))
-    camera.look_at(target + Vector3(0, 0.12, 0), Vector3.UP)
+        # 跟随阻尼：位置以 10/s 指数跟随，移动时不抢方向、不生硬
+        camera.position = camera.position.lerp(desired, 1.0 - exp(-10.0 * delta))
+    camera.look_at(character.position + Vector3(0, 1.60, 0), Vector3.UP)
+    # 贴墙镜头被压到人物身上时隐藏人物防穿模闪烁（带迟滞）
+    var cam_dist := camera.position.distance_to(target)
+    if character.visible and cam_dist < 0.45:
+        character.visible = false
+    elif not character.visible and cam_dist > 0.70:
+        character.visible = true
 
 func toggle_first_person() -> void:
+    # 切换不跳方向：镜头角/目标角/速度/人物朝向全部保留，
+    # 一三人称共用同一套移动与转身手感。
     first_person = not first_person
+    if not first_person:
+        character.visible = true
+        camera.position = Vector3.ZERO  # 下一帧直接落到第三人称机位，不飞掠
     save_settings()
     toast("第一人称" if first_person else "第三人称")
 
 # ---------------- 触摸输入 ----------------
-func _unhandled_input(event: InputEvent) -> void:
+## 输入分工（多点触控互不干扰）：
+## - emulate_mouse_from_touch=true：触摸同时生成鼠标事件给 Button。
+##   触摸处理放在 _input（GUI 之前）：按下时先查是否落在可见按钮/面板上，
+##   落上就不启动摇杆/镜头/点按（按钮触摸不抢摇杆/镜头，GUI 正常收到按下）；
+##   已跟踪的拖动按 ID 全程处理，手指滑过按钮/面板也不会被 GUI 吞掉卡住。
+## - 鼠标事件一律忽略（桌面靠 emulate_touch_from_mouse 转成触摸事件走同一路径）。
+## - 左下区域触点 = 摇杆（浮动摇杆，落点即中心），其余空白 = 镜头拖动，
+##   两者按触摸 ID 分开跟踪，可同时边跑边转镜头；第三指点按钮不影响前两者。
+
+func _input(event: InputEvent) -> void:
+    if layout_editing:
+        handle_layout_edit_input(event)
+        return
     if viewer.visible:
         handle_viewer_input(event)
         return
@@ -306,8 +470,16 @@ func _unhandled_input(event: InputEvent) -> void:
         var t := event as InputEventScreenTouch
         var vp_size := get_viewport().get_visible_rect().size
         if t.pressed:
-            if t.position.x < vp_size.x * 0.42 and t.position.y > vp_size.y * 0.35 and joy_touch_id == -1:
+            if is_position_over_gui(t.position):
+                return
+            if t.position.x < vp_size.x * 0.42 and t.position.y > vp_size.y * 0.38 and joy_touch_id == -1:
                 joy_touch_id = t.index
+                # 浮动摇杆：底座移到落点（钳在左下区内），推哪走哪不跳变
+                var half := joy_base.size * 0.5
+                var center := Vector2(
+                    clampf(t.position.x, half.x + 8.0, vp_size.x * 0.42),
+                    clampf(t.position.y, vp_size.y * 0.38, vp_size.y - half.y - 8.0))
+                joy_base.position = center - half
                 update_joystick(t.position)
             elif look_touch_id == -1:
                 look_touch_id = t.index
@@ -326,11 +498,18 @@ func _unhandled_input(event: InputEvent) -> void:
                     handle_tap(t.position)
     elif event is InputEventScreenDrag:
         var dr := event as InputEventScreenDrag
+        if dr.index == joy_touch_id or dr.index == look_touch_id:
+            get_viewport().set_input_as_handled()
         if dr.index == joy_touch_id:
             update_joystick(dr.position)
         elif dr.index == look_touch_id:
-            cam_yaw -= dr.relative.x * 0.0042
-            cam_pitch = clamp(cam_pitch - dr.relative.y * 0.0035, -0.85, 0.75)
+            # 镜头拖动：横滑转视角、竖滑俯仰；灵敏度单独可调，
+            # 单事件位移钳制防手指跳点甩镜头，目标角由 update_camera 阻尼。
+            var rel := dr.relative.limit_length(64.0)
+            var sens: float = CAM_SENS[clampi(int(settings.cam_sens), 0, 2)]
+            cam_yaw_target -= rel.x * 0.0034 * sens
+            cam_pitch_target = clampf(cam_pitch_target - rel.y * 0.0028 * sens, -0.85, 0.75)
+            look_last = dr.position
     elif event is InputEventKey and event.pressed and not event.echo:
         match event.keycode:
             KEY_V:
@@ -339,20 +518,49 @@ func _unhandled_input(event: InputEvent) -> void:
                 do_jump()
             KEY_F:
                 press_interact()
+            KEY_C:
+                do_crouch()
+
+## 触点是否落在可见的按钮/面板/滚动区上（这些区域的触摸归 GUI，
+## 不启动摇杆/镜头/点按，避免与 Button 的 pressed 双触发）。
+func is_position_over_gui(pos: Vector2) -> bool:
+    return _gui_hit(ui_layer, pos)
+
+func _gui_hit(node: Node, pos: Vector2) -> bool:
+    for child in node.get_children():
+        if child is Control:
+            var c := child as Control
+            if not c.visible:
+                continue
+            if c.mouse_filter != Control.MOUSE_FILTER_IGNORE \
+                    and c.get_global_rect().has_point(pos) \
+                    and (c is Button or c is PanelContainer or c is ScrollContainer):
+                return true
+            if _gui_hit(c, pos):
+                return true
+    return false
 
 func update_joystick(pos: Vector2) -> void:
     var center: Vector2 = joy_base.global_position + joy_base.size * 0.5
     var offset := pos - center
-    var max_r := 62.0
+    var max_r := joy_base.size.x * 0.36
     if offset.length() > max_r:
         offset = offset.normalized() * max_r
     joy_knob.position = joy_base.position + joy_base.size * 0.5 + offset - joy_knob.size * 0.5
     move_input = offset / max_r
-    if sitting and move_input.length() > 0.5:
+    # 坐沙发时推杆站起：用整形后模长判断，死区内小推不误站起，
+    # 灵敏度档位下阈值一致（整形模长 > 0.18 约等于中推）。
+    if sitting and shaped_joy_input(move_input).length() > 0.18:
         stand_up()
 
 func reset_joystick() -> void:
+    joy_base.position = joy_home_pos
     joy_knob.position = joy_base.position + joy_base.size * 0.5 - joy_knob.size * 0.5
+
+func do_crouch() -> void:
+    if sitting:
+        return
+    character.play_action("crouch")
 
 func handle_tap(pos: Vector2) -> void:
     if photo_mode:
@@ -398,7 +606,7 @@ func load_gallery() -> void:
 func refresh_picture(i: int) -> void:
     var path: String = gallery_paths[i]
     if path != "":
-        var img := Image.load_from_file(path)
+        var img := Image.load_from_file(to_abs_path(path))
         if img:
             var wall := img.duplicate() as Image
             var max_side := 1024
@@ -419,33 +627,111 @@ func pick_pictures() -> void:
 func _on_pictures_picked(status: bool, paths: PackedStringArray, _idx: int) -> void:
     if not status or paths.is_empty():
         return
-    var start := 0
-    # 单张时换到当前查看/第一幅空位逻辑：从第一幅开始铺，多选依次铺满
+    var ok_count := 0
     for n in paths.size():
-        var slot := (start + n) % PICTURE_COUNT
-        var src := paths[n]
-        var ext := src.get_extension().to_lower()
-        if ext == "":
-            ext = "jpg"
-        for e in ["jpg", "jpeg", "png", "webp"]:
-            var old := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, e]
-            if FileAccess.file_exists(old):
-                DirAccess.remove_absolute(old)
-        var dest := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, ext]
-        if copy_file(src, dest):
-            gallery_paths[slot] = dest
-            refresh_picture(slot)
-    toast("已换上 %d 张照片" % paths.size())
+        var slot := n % PICTURE_COUNT
+        if import_picture_slot(slot, paths[n]):
+            ok_count += 1
+    if ok_count == 0:
+        toast("照片导入失败，请重新选择")
+    elif ok_count < paths.size():
+        toast("已换上 %d 张，%d 张导入失败" % [ok_count, paths.size() - ok_count])
+    else:
+        toast("已换上 %d 张照片" % ok_count)
 
-func copy_file(src: String, dest: String) -> bool:
-    var data := FileAccess.get_file_as_bytes(src)
-    if data.is_empty():
+## 把一张照片导入画廊槽位。复制成功后才删旧槽位文件；
+## 失败时旧图原样保留，返回 false（调用方 toast 报错，不假成功）。
+func import_picture_slot(slot: int, src: String) -> bool:
+    var ext := infer_extension(src, ["jpg", "jpeg", "png", "webp"], "jpg")
+    var dest := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, ext]
+    if not copy_file(src, dest):
         return false
-    var f := FileAccess.open(dest, FileAccess.WRITE)
-    if f == null:
-        return false
-    f.store_buffer(data)
+    for e in ["jpg", "jpeg", "png", "webp"]:
+        var old := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, e]
+        if old != dest and FileAccess.file_exists(old):
+            DirAccess.remove_absolute(old)
+    gallery_paths[slot] = dest
+    refresh_picture(slot)
     return true
+
+## 扩展名推断：路径扩展名 -> 插件查到的显示名扩展名 -> MIME 类型 -> 兜底。
+## content:// URI 本身通常没有扩展名，必须靠显示名/MIME。
+func infer_extension(src: String, allowed: Array, fallback: String) -> String:
+    var ext := src.get_extension().to_lower()
+    if ext in allowed:
+        return ext
+    if tv_plugin != null and tv_plugin.has_method("get_display_name"):
+        var display_name := str(tv_plugin.get_display_name(src))
+        ext = display_name.get_extension().to_lower()
+        if ext in allowed:
+            return ext
+    if tv_plugin != null and tv_plugin.has_method("get_mime_type"):
+        var mime := str(tv_plugin.get_mime_type(src)).to_lower()
+        var mime_ext := {
+            "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+            "video/mp4": "mp4", "video/quicktime": "mov",
+            "video/x-matroska": "mkv", "video/webm": "webm",
+            "video/ogg": "ogv", "audio/mpeg": "mp3", "audio/ogg": "ogg",
+            "audio/wav": "wav", "audio/x-wav": "wav", "audio/mp4": "m4a",
+        }
+        if mime_ext.has(mime) and str(mime_ext[mime]) in allowed:
+            return str(mime_ext[mime])
+    return fallback
+
+## 源文件的显示名（content:// 走插件查 OpenableColumns，其余取文件名）。
+func source_display_name(src: String) -> String:
+    if src.begins_with("content://") and tv_plugin != null \
+            and tv_plugin.has_method("get_display_name"):
+        var n := str(tv_plugin.get_display_name(src))
+        if n != "":
+            return n
+    return src.get_file()
+
+## user:// 相对路径 -> 绝对文件系统路径（插件/MediaCodec 只认绝对路径）。
+func to_abs_path(path: String) -> String:
+    if path.begins_with("user://"):
+        return OS.get_user_data_dir() + "/" + path.trim_prefix("user://")
+    return ProjectSettings.globalize_path(path)
+
+## 复制文件到 dest（user:// 路径）。content:// 走插件 ContentResolver
+## 流式复制，普通路径走 FileAccess 分块复制（大视频不整读进内存）。
+## 先写 dest + ".part" 临时文件，成功且非空才替换 dest；
+## 失败删除残片并返回 false，dest 原文件不受影响。
+func copy_file(src: String, dest: String) -> bool:
+    var dest_abs := to_abs_path(dest)
+    DirAccess.make_dir_recursive_absolute(dest_abs.get_base_dir())
+    var part_abs := dest_abs + ".part"
+    if FileAccess.file_exists(part_abs):
+        DirAccess.remove_absolute(part_abs)
+    var ok := false
+    if src.begins_with("content://"):
+        if tv_plugin != null and tv_plugin.has_method("copy_uri_to_file"):
+            ok = bool(tv_plugin.copy_uri_to_file(src, part_abs))
+    else:
+        var fin := FileAccess.open(src, FileAccess.READ)
+        if fin != null:
+            var fout := FileAccess.open(part_abs, FileAccess.WRITE)
+            if fout != null:
+                ok = true
+                while not fin.eof_reached():
+                    var chunk := fin.get_buffer(1024 * 1024)
+                    if chunk.is_empty():
+                        break
+                    fout.store_buffer(chunk)
+                fout.close()
+            fin.close()
+    if ok:
+        var check := FileAccess.open(part_abs, FileAccess.READ)
+        ok = check != null and check.get_length() > 0
+        if check != null:
+            check.close()
+    if not ok:
+        if FileAccess.file_exists(part_abs):
+            DirAccess.remove_absolute(part_abs)
+        return false
+    if FileAccess.file_exists(dest_abs):
+        DirAccess.remove_absolute(dest_abs)
+    return DirAccess.rename_absolute(part_abs, dest_abs) == OK
 
 # 原图查看器
 func open_viewer(i: int) -> void:
@@ -462,7 +748,7 @@ func update_viewer_image() -> void:
     if path.begins_with("res://"):
         viewer_tex.texture = load(path)
     else:
-        var img := Image.load_from_file(path)
+        var img := Image.load_from_file(to_abs_path(path))
         if img:
             viewer_tex.texture = ImageTexture.create_from_image(img)
     apply_viewer_transform()
@@ -533,22 +819,31 @@ func _on_videos_picked(status: bool, paths: PackedStringArray, _idx: int) -> voi
     if not status or paths.is_empty():
         return
     var first_new := video_list.size()
+    var fail_count := 0
     for src in paths:
-        var fname := src.get_file()
-        if fname == "":
-            fname = "video_%d.mp4" % Time.get_ticks_msec()
+        var fname := source_display_name(src)
+        var ext := infer_extension(src, ["mp4", "mov", "mkv", "webm", "ogv"], "mp4")
+        if fname == "" or fname.get_extension().to_lower() != ext:
+            var base := fname.get_basename() if fname != "" else "video_%d" % Time.get_ticks_msec()
+            fname = base + "." + ext
+        fname = fname.replace("/", "_").replace("\\", "_")
         var dest := VIDEO_DIR + "/" + fname
         var n := 1
         while FileAccess.file_exists(dest):
-            dest = VIDEO_DIR + "/" + fname.get_basename() + "_%d." % n + fname.get_extension()
+            dest = VIDEO_DIR + "/" + fname.get_basename() + "_%d." % n + ext
             n += 1
         if copy_file(src, dest):
             video_list.append({"path": dest, "name": fname})
+        else:
+            fail_count += 1
     save_video_list()
     if video_list.size() > first_new:
         video_index = first_new
         play_current_video()
-        toast("已添加视频，开始播放")
+        toast("已添加视频，开始播放" if fail_count == 0
+            else "已添加视频，%d 个导入失败" % fail_count)
+    else:
+        toast("视频导入失败，请重新选择")
 
 func play_current_video() -> void:
     if video_list.is_empty():
@@ -561,6 +856,7 @@ func play_current_video() -> void:
         using_plugin_video = false
         var stream := VideoStreamTheora.new()
         stream.file = path
+        tv_player.loop = video_list.size() <= 1  # 多集时靠 finished 轮播
         tv_player.stream = stream
         tv_player.volume_db = linear_to_db(max(0.001, float(settings.tv_volume)))
         tv_player.play()
@@ -573,7 +869,15 @@ func play_current_video() -> void:
         tv_plugin.set_volume(float(settings.tv_volume))
         if tv_plugin.has_method("set_loop"):
             tv_plugin.set_loop(video_list.size() <= 1)
-        tv_playing = bool(tv_plugin.play_video(path))
+        # 插件/MediaCodec 只认绝对路径，user:// 相对路径会打不开
+        var abs_path := to_abs_path(path)
+        if not FileAccess.file_exists(abs_path):
+            tv_playing = false
+            toast("视频文件不存在，重新添加试试")
+            save_settings()
+            update_tv_panel()
+            return
+        tv_playing = bool(tv_plugin.play_video(abs_path))
         if not tv_playing:
             toast("这个视频播放失败，换一个试试")
     else:
@@ -588,6 +892,10 @@ func stop_tv_players() -> void:
         tv_plugin.stop_video()
 
 func toggle_tv_pause() -> void:
+    if using_plugin_video and tv_plugin != null and tv_playing and not tv_paused \
+            and not bool(tv_plugin.is_playing()):
+        play_current_video()  # 已播完，点播放=重播
+        return
     if not tv_playing and not tv_paused:
         play_current_video()
         return
@@ -656,26 +964,34 @@ func _on_music_picked(status: bool, paths: PackedStringArray, _idx: int) -> void
     if not status or paths.is_empty():
         return
     var src := paths[0]
-    var dest := MUSIC_DIR + "/" + src.get_file()
+    var fname := source_display_name(src)
+    var ext := infer_extension(src, ["mp3", "ogg", "wav", "m4a"], "mp3")
+    if fname == "" or fname.get_extension().to_lower() != ext:
+        var base := fname.get_basename() if fname != "" else "music_%d" % Time.get_ticks_msec()
+        fname = base + "." + ext
+    fname = fname.replace("/", "_").replace("\\", "_")
+    var dest := MUSIC_DIR + "/" + fname
     if copy_file(src, dest):
         music_path = dest
         save_settings()
         load_music(dest, true)
+    else:
+        toast("音乐导入失败，请重新选择")
 
 func load_music(path: String, autoplay: bool) -> void:
     var ext := path.get_extension().to_lower()
     var stream: AudioStream = null
     match ext:
         "mp3":
-            stream = AudioStreamMP3.load_from_file(path)
+            stream = AudioStreamMP3.load_from_file(to_abs_path(path))
             if stream:
                 stream.loop = true
         "ogg":
-            stream = AudioStreamOggVorbis.load_from_file(path)
+            stream = AudioStreamOggVorbis.load_from_file(to_abs_path(path))
             if stream:
                 stream.loop = true
         "wav":
-            stream = AudioStreamWAV.load_from_file(path)
+            stream = AudioStreamWAV.load_from_file(to_abs_path(path))
     if stream == null:
         toast("这个音乐格式不支持，选 mp3/ogg 试试")
         return
@@ -686,97 +1002,137 @@ func load_music(path: String, autoplay: bool) -> void:
         toast("音乐播放中：" + path.get_file())
 
 # ---------------- UI ----------------
+## 布局（参照对局第三人称拇指热区，只借布局逻辑）：
+## - 左下浮动摇杆；右下大跳跃键 + 蹲下/互动/动作/视角簇，间距防误触；
+## - 次要功能（换图/电视/音乐/拍照/设置）收进右上角「菜单」，不堆满屏；
+## - 全部按钮锚定四角 + 安全区内边距，16:9~21:9 不重叠不溢出，
+##   不遮画面中心与人物（人物偏下、按钮贴边）。
+## 触摸：emulate_mouse_from_touch=true 后 Button 能收到触摸；
+## 每个按钮显式 mouse_filter=STOP、focus_mode=NONE（防焦点抢空格/回车）；
+## 容器/标签一律 IGNORE 不挡按钮与镜头拖动。
+
+func _button_style(bg: Color, radius: int) -> StyleBoxFlat:
+    var sb := StyleBoxFlat.new()
+    sb.bg_color = bg
+    sb.corner_radius_top_left = radius
+    sb.corner_radius_top_right = radius
+    sb.corner_radius_bottom_left = radius
+    sb.corner_radius_bottom_right = radius
+    sb.border_width_left = 2
+    sb.border_width_right = 2
+    sb.border_width_top = 2
+    sb.border_width_bottom = 2
+    sb.border_color = Color(1, 1, 1, 0.35)
+    sb.content_margin_left = 14
+    sb.content_margin_right = 14
+    sb.content_margin_top = 8
+    sb.content_margin_bottom = 8
+    return sb
+
 func make_button(text: String, parent: Node, callable: Callable, font_size := 26) -> Button:
     var b := Button.new()
     b.text = text
+    b.mouse_filter = Control.MOUSE_FILTER_STOP
+    b.focus_mode = Control.FOCUS_NONE
     b.add_theme_font_size_override("font_size", font_size)
     b.custom_minimum_size = Vector2(96, 56)
-    var sb := StyleBoxFlat.new()
-    sb.bg_color = Color(0.08, 0.09, 0.14, 0.72)
-    sb.corner_radius_top_left = 16
-    sb.corner_radius_top_right = 16
-    sb.corner_radius_bottom_left = 16
-    sb.corner_radius_bottom_right = 16
-    sb.content_margin_left = 16
-    sb.content_margin_right = 16
-    sb.content_margin_top = 8
-    sb.content_margin_bottom = 8
-    b.add_theme_stylebox_override("normal", sb)
-    var sb2 := sb.duplicate() as StyleBoxFlat
-    sb2.bg_color = Color(0.25, 0.32, 0.55, 0.9)
-    b.add_theme_stylebox_override("pressed", sb2)
-    b.add_theme_stylebox_override("hover", sb2)
+    b.add_theme_stylebox_override("normal", _button_style(Color(0.08, 0.09, 0.14, 0.72), 16))
+    b.add_theme_stylebox_override("pressed", _button_style(Color(0.30, 0.42, 0.75, 0.95), 16))
+    b.add_theme_stylebox_override("hover", _button_style(Color(0.16, 0.20, 0.34, 0.85), 16))
     b.add_theme_color_override("font_color", Color.WHITE)
+    b.add_theme_color_override("font_pressed_color", Color.WHITE)
     b.pressed.connect(callable)
+    # 按下视觉反馈：轻微缩小（pivot 在中心，布局时更新）
+    b.button_down.connect(func() -> void: b.scale = Vector2.ONE * 0.93)
+    b.button_up.connect(func() -> void: b.scale = Vector2.ONE)
+    b.resized.connect(func() -> void: b.pivot_offset = b.size * 0.5)
     parent.add_child(b)
+    return b
+
+func make_round_button(text: String, parent: Node, callable: Callable,
+        diameter: float, font_size := 28) -> Button:
+    var b := make_button(text, parent, callable, font_size)
+    var r := int(diameter * 0.5)
+    b.custom_minimum_size = Vector2(diameter, diameter)
+    b.size = Vector2(diameter, diameter)
+    b.add_theme_stylebox_override("normal", _button_style(Color(0.08, 0.09, 0.14, 0.55), r))
+    b.add_theme_stylebox_override("pressed", _button_style(Color(0.30, 0.42, 0.75, 0.92), r))
+    b.add_theme_stylebox_override("hover", _button_style(Color(0.16, 0.20, 0.34, 0.75), r))
     return b
 
 func build_ui() -> void:
     ui_layer = CanvasLayer.new()
     add_child(ui_layer)
-    # 摇杆
+    # 摇杆（左下，浮动；底座/摇杆头不吃触摸，触摸走 _input）
     joy_base = Control.new()
-    joy_base.position = Vector2(36, 470)
-    joy_base.size = Vector2(170, 170)
+    joy_base.size = Vector2(190, 190)
     joy_base.mouse_filter = Control.MOUSE_FILTER_IGNORE
     var joy_bg := Panel.new()
     joy_bg.set_anchors_preset(Control.PRESET_FULL_RECT)
     joy_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
     var jsb := StyleBoxFlat.new()
-    jsb.bg_color = Color(1, 1, 1, 0.13)
-    jsb.corner_radius_top_left = 85
-    jsb.corner_radius_top_right = 85
-    jsb.corner_radius_bottom_left = 85
-    jsb.corner_radius_bottom_right = 85
+    jsb.bg_color = Color(0.05, 0.06, 0.10, 0.28)
+    jsb.corner_radius_top_left = 95
+    jsb.corner_radius_top_right = 95
+    jsb.corner_radius_bottom_left = 95
+    jsb.corner_radius_bottom_right = 95
+    jsb.border_width_left = 2
+    jsb.border_width_right = 2
+    jsb.border_width_top = 2
+    jsb.border_width_bottom = 2
+    jsb.border_color = Color(1, 1, 1, 0.45)
     joy_bg.add_theme_stylebox_override("panel", jsb)
     joy_base.add_child(joy_bg)
     ui_layer.add_child(joy_base)
     joy_knob = Control.new()
-    joy_knob.size = Vector2(74, 74)
+    joy_knob.size = Vector2(80, 80)
     joy_knob.mouse_filter = Control.MOUSE_FILTER_IGNORE
     var knob := Panel.new()
     knob.set_anchors_preset(Control.PRESET_FULL_RECT)
     knob.mouse_filter = Control.MOUSE_FILTER_IGNORE
     var ksb := StyleBoxFlat.new()
-    ksb.bg_color = Color(1, 1, 1, 0.38)
-    ksb.corner_radius_top_left = 37
-    ksb.corner_radius_top_right = 37
-    ksb.corner_radius_bottom_left = 37
-    ksb.corner_radius_bottom_right = 37
+    ksb.bg_color = Color(1, 1, 1, 0.50)
+    ksb.corner_radius_top_left = 40
+    ksb.corner_radius_top_right = 40
+    ksb.corner_radius_bottom_left = 40
+    ksb.corner_radius_bottom_right = 40
     knob.add_theme_stylebox_override("panel", ksb)
     joy_knob.add_child(knob)
     ui_layer.add_child(joy_knob)
-    reset_joystick()
     hud_controls.append_array([joy_base, joy_knob])
-    # 右侧按钮列
-    var right := VBoxContainer.new()
-    right.set_anchors_preset(Control.PRESET_CENTER_RIGHT)
-    right.position = Vector2(-128, -190)
-    right.add_theme_constant_override("separation", 12)
-    ui_layer.add_child(right)
-    hud_controls.append(right)
-    make_button("跳", right, do_jump)
-    make_button("动作", right, func() -> void: action_panel.visible = not action_panel.visible)
-    make_button("视角", right, toggle_first_person)
-    interact_btn = make_button("互动", right, press_interact)
+    # 右下拇指簇：跳跃最大最靠角，蹲下在其左，互动/动作在其上，视角再左
+    var jump_btn := make_round_button("跳", ui_layer, do_jump, 122, 36)
+    var crouch_btn := make_round_button("蹲", ui_layer, do_crouch, 94, 30)
+    interact_btn = make_round_button("互动", ui_layer, press_interact, 106, 28)
     interact_btn.visible = false
-    # 顶部按钮行
-    var top := HBoxContainer.new()
-    top.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-    top.position = Vector2(-660, 18)
-    top.add_theme_constant_override("separation", 10)
-    ui_layer.add_child(top)
-    hud_controls.append(top)
-    make_button("换图", top, pick_pictures, 24)
-    make_button("电视", top, func() -> void: tv_panel.visible = not tv_panel.visible, 24)
-    make_button("音乐", top, pick_music, 24)
-    make_button("拍照", top, enter_photo_mode, 24)
-    make_button("设置", top, func() -> void: settings_panel.visible = not settings_panel.visible, 24)
-    # 提示
+    var action_btn := make_round_button("动作", ui_layer,
+        func() -> void: action_panel.visible = not action_panel.visible, 86, 26)
+    var view_btn := make_round_button("视角", ui_layer, toggle_first_person, 82, 26)
+    # 右上角菜单（次要功能收纳）
+    var menu_btn := make_button("菜单", ui_layer,
+        func() -> void: menu_panel.visible = not menu_panel.visible, 26)
+    menu_btn.custom_minimum_size = Vector2(104, 58)
+    hud_buttons = {
+        "jump": jump_btn, "crouch": crouch_btn, "interact": interact_btn,
+        "action": action_btn, "view": view_btn, "menu": menu_btn,
+    }
+    hud_controls.append_array([jump_btn, crouch_btn, interact_btn, action_btn, view_btn, menu_btn])
+    hud_base_sizes = {
+        "joystick": Vector2(190, 190), "jump": Vector2(122, 122),
+        "crouch": Vector2(94, 94), "interact": Vector2(106, 106),
+        "action": Vector2(86, 86), "view": Vector2(82, 82),
+        "menu": Vector2(104, 58),
+    }
+    # 提示（不挡触摸）
     toast_label = Label.new()
+    toast_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
     toast_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
-    toast_label.position = Vector2(-300, 84)
-    toast_label.size = Vector2(600, 40)
+    # 注意：锚点控件必须直接设 offset，设 position 会按当前锚点换算偏移，
+    # 导致元素跑到屏幕外（旧版面板/按钮点不了的根源之一）。
+    toast_label.offset_left = -300
+    toast_label.offset_right = 300
+    toast_label.offset_top = 84
+    toast_label.offset_bottom = 124
     toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
     toast_label.add_theme_font_size_override("font_size", 26)
     toast_label.add_theme_color_override("font_color", Color.WHITE)
@@ -784,12 +1140,356 @@ func build_ui() -> void:
     toast_label.add_theme_constant_override("shadow_offset_x", 2)
     toast_label.add_theme_constant_override("shadow_offset_y", 2)
     ui_layer.add_child(toast_label)
+    build_menu_panel()
     build_action_panel()
     build_tv_panel()
     build_settings_panel()
     build_viewer()
     build_guide()
     build_photo_bar()
+    build_layout_editor()
+    layout_hud()
+    get_viewport().size_changed.connect(layout_hud)
+
+## 安全区内边距（刘海/挖孔）：DisplayServer 安全区是屏幕像素，
+## 换算到视口坐标；桌面/无安全区时为 0，再叠加基础边距。
+func compute_safe_insets() -> Vector4:
+    var win := DisplayServer.window_get_size()
+    if win.x <= 0 or win.y <= 0:
+        return Vector4.ZERO
+    var safe := DisplayServer.get_display_safe_area()
+    if safe.size.x <= 0 or safe.size.y <= 0:
+        return Vector4.ZERO
+    var vp := get_viewport().get_visible_rect().size
+    var sx := vp.x / float(win.x)
+    var sy := vp.y / float(win.y)
+    return Vector4(
+        maxf(0.0, safe.position.x * sx),
+        maxf(0.0, safe.position.y * sy),
+        maxf(0.0, (win.x - safe.position.x - safe.size.x) * sx),
+        maxf(0.0, (win.y - safe.position.y - safe.size.y) * sy))
+
+## 按当前视口尺寸 + 安全区摆放 HUD（锚点等效的手工布局，
+## 16:9~21:9 都贴角、不重叠）。按钮 pivot 同步到中心供按下缩放。
+func layout_hud() -> void:
+    if ui_layer == null or joy_base == null:
+        return
+    safe_insets = compute_safe_insets()
+    var vp := get_viewport().get_visible_rect().size
+    # 先复位默认尺寸/透明度，再叠加自定义布局
+    joy_base.size = hud_base_sizes["joystick"]
+    joy_knob.size = Vector2(80, 80)
+    joy_base.modulate.a = 1.0
+    joy_knob.modulate.a = 1.0
+    for key in hud_buttons.keys():
+        var btn: Button = hud_buttons[key]
+        btn.size = hud_base_sizes[key]
+        btn.custom_minimum_size = hud_base_sizes[key]
+        btn.modulate.a = 1.0
+        btn.scale = Vector2.ONE
+    var l := safe_insets.x
+    var t := safe_insets.y
+    var r := safe_insets.z
+    var b := safe_insets.w
+    # 摇杆左下
+    joy_home_pos = Vector2(l + 52.0, vp.y - b - 52.0 - joy_base.size.y)
+    if joy_touch_id == -1:
+        reset_joystick()
+    # 右下簇（x/y 为距右/下边缘的偏移，含安全区）
+    _place_hud_button("jump", vp, r + 46.0, b + 46.0)
+    _place_hud_button("crouch", vp, r + 46.0 + 122.0 + 30.0, b + 46.0)
+    _place_hud_button("action", vp, r + 64.0, b + 46.0 + 122.0 + 28.0)
+    _place_hud_button("interact", vp, r + 46.0 + 122.0 + 34.0, b + 46.0 + 94.0 + 30.0)
+    _place_hud_button("view", vp, r + 46.0 + 122.0 + 30.0 + 94.0 + 26.0, b + 52.0)
+    # 菜单右上
+    var menu_btn: Button = hud_buttons["menu"]
+    menu_btn.size = Vector2(104, 58)
+    menu_btn.position = Vector2(vp.x - r - 24.0 - menu_btn.size.x, t + 20.0)
+    menu_btn.pivot_offset = menu_btn.size * 0.5
+    apply_custom_layout()
+    for panel in [menu_panel, action_panel, tv_panel, settings_panel, guide_panel, layout_bar]:
+        if panel != null and panel.visible:
+            center_panel(panel)
+    if photo_bar != null and photo_bar.visible:
+        center_photo_bar()
+
+func _place_hud_button(key: String, vp: Vector2, right_off: float, bottom_off: float) -> void:
+    var btn: Button = hud_buttons[key]
+    btn.position = Vector2(vp.x - right_off - btn.size.x, vp.y - bottom_off - btn.size.y)
+    btn.pivot_offset = btn.size * 0.5
+
+# ---------------- 自定义布局编辑 ----------------
+## 入口：菜单 -> 设置 -> 布局调整。编辑模式下摇杆与各 HUD 按钮
+## 可拖动到任意位置，选中后用滑杆调大小/透明度；保存写入 settings
+## （中心点相对坐标 + scale + alpha），重启/不同比例屏幕自动恢复；
+## 取消还原进入前布局，恢复默认清空自定义。编辑中拖动不触发原功能。
+
+const LAYOUT_KEYS := ["joystick", "jump", "crouch", "interact", "action", "view", "menu"]
+const LAYOUT_NAMES := {
+    "joystick": "摇杆", "jump": "跳跃", "crouch": "蹲下", "interact": "互动",
+    "action": "动作", "view": "视角", "menu": "菜单",
+}
+
+func layout_control(key: String) -> Control:
+    return joy_base if key == "joystick" else hud_buttons[key]
+
+func apply_custom_layout() -> void:
+    var layout: Dictionary = settings.get("hud_layout", {})
+    var vp := get_viewport().get_visible_rect().size
+    for key in layout.keys():
+        if key not in LAYOUT_KEYS or not (layout[key] is Dictionary):
+            continue
+        var entry: Dictionary = layout[key]
+        var ctrl := layout_control(key)
+        var scale := clampf(float(entry.get("scale", 1.0)), 0.6, 1.6)
+        var base: Vector2 = hud_base_sizes[key]
+        ctrl.size = base * scale
+        if ctrl is Button:
+            (ctrl as Button).custom_minimum_size = ctrl.size
+        var center := Vector2(float(entry.get("cx", 0.5)) * vp.x,
+            float(entry.get("cy", 0.5)) * vp.y)
+        center.x = clampf(center.x, ctrl.size.x * 0.5, vp.x - ctrl.size.x * 0.5)
+        center.y = clampf(center.y, ctrl.size.y * 0.5, vp.y - ctrl.size.y * 0.5)
+        ctrl.position = center - ctrl.size * 0.5
+        ctrl.pivot_offset = ctrl.size * 0.5
+        ctrl.modulate.a = clampf(float(entry.get("alpha", 1.0)), 0.25, 1.0)
+        if key == "joystick":
+            joy_knob.size = Vector2(80, 80) * scale
+            joy_knob.modulate.a = ctrl.modulate.a
+            joy_home_pos = ctrl.position
+            if joy_touch_id == -1:
+                reset_joystick()
+
+func ensure_layout_entry(key: String) -> Dictionary:
+    var layout: Dictionary = settings.hud_layout
+    if not (layout.get(key) is Dictionary):
+        var ctrl := layout_control(key)
+        var vp := get_viewport().get_visible_rect().size
+        var center := ctrl.position + ctrl.size * 0.5
+        layout[key] = {
+            "cx": center.x / vp.x, "cy": center.y / vp.y,
+            "scale": ctrl.size.x / hud_base_sizes[key].x,
+            "alpha": ctrl.modulate.a,
+        }
+        settings.hud_layout = layout
+    return layout[key]
+
+func build_layout_editor() -> void:
+    layout_highlight = Panel.new()
+    layout_highlight.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    var hsb := StyleBoxFlat.new()
+    hsb.bg_color = Color(1, 0.85, 0.3, 0.16)
+    hsb.border_width_left = 3
+    hsb.border_width_right = 3
+    hsb.border_width_top = 3
+    hsb.border_width_bottom = 3
+    hsb.border_color = Color(1, 0.85, 0.3, 0.95)
+    hsb.corner_radius_top_left = 18
+    hsb.corner_radius_top_right = 18
+    hsb.corner_radius_bottom_left = 18
+    hsb.corner_radius_bottom_right = 18
+    layout_highlight.add_theme_stylebox_override("panel", hsb)
+    layout_highlight.visible = false
+    ui_layer.add_child(layout_highlight)
+    var parts := panel_box("布局调整")
+    layout_bar = parts[0]
+    layout_bar.set_meta("center_top", true)
+    layout_selected_label = Label.new()
+    layout_selected_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    layout_selected_label.text = "拖动摇杆/按钮到想要的位置，点选后可调大小和透明度"
+    layout_selected_label.add_theme_font_size_override("font_size", 24)
+    layout_selected_label.add_theme_color_override("font_color", Color(0.9, 0.93, 1))
+    layout_selected_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+    parts[1].add_child(layout_selected_label)
+    var size_row := HBoxContainer.new()
+    size_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    size_row.add_theme_constant_override("separation", 12)
+    parts[1].add_child(size_row)
+    var size_label := Label.new()
+    size_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    size_label.text = "大小"
+    size_label.add_theme_font_size_override("font_size", 24)
+    size_label.add_theme_color_override("font_color", Color.WHITE)
+    size_row.add_child(size_label)
+    layout_size_slider = HSlider.new()
+    layout_size_slider.custom_minimum_size = Vector2(560, 44)
+    layout_size_slider.min_value = 0.6
+    layout_size_slider.max_value = 1.6
+    layout_size_slider.step = 0.05
+    layout_size_slider.value = 1.0
+    layout_size_slider.focus_mode = Control.FOCUS_NONE
+    layout_size_slider.value_changed.connect(func(v: float) -> void:
+        if layout_selected != "":
+            ensure_layout_entry(layout_selected)["scale"] = v
+            layout_hud())
+    size_row.add_child(layout_size_slider)
+    var alpha_row := HBoxContainer.new()
+    alpha_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    alpha_row.add_theme_constant_override("separation", 12)
+    parts[1].add_child(alpha_row)
+    var alpha_label := Label.new()
+    alpha_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    alpha_label.text = "透明度"
+    alpha_label.add_theme_font_size_override("font_size", 24)
+    alpha_label.add_theme_color_override("font_color", Color.WHITE)
+    alpha_row.add_child(alpha_label)
+    layout_alpha_slider = HSlider.new()
+    layout_alpha_slider.custom_minimum_size = Vector2(560, 44)
+    layout_alpha_slider.min_value = 0.25
+    layout_alpha_slider.max_value = 1.0
+    layout_alpha_slider.step = 0.05
+    layout_alpha_slider.value = 1.0
+    layout_alpha_slider.focus_mode = Control.FOCUS_NONE
+    layout_alpha_slider.value_changed.connect(func(v: float) -> void:
+        if layout_selected != "":
+            ensure_layout_entry(layout_selected)["alpha"] = v
+            layout_hud())
+    alpha_row.add_child(layout_alpha_slider)
+    var btn_row := HBoxContainer.new()
+    btn_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    btn_row.add_theme_constant_override("separation", 14)
+    btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
+    parts[1].add_child(btn_row)
+    make_button("保存", btn_row, func() -> void: exit_layout_edit(true), 26)
+    make_button("取消", btn_row, func() -> void: exit_layout_edit(false), 26)
+    make_button("恢复默认", btn_row, func() -> void:
+        settings.hud_layout = {}
+        layout_hud()
+        toast("已恢复默认布局，点保存生效"), 26)
+
+func enter_layout_edit() -> void:
+    layout_editing = true
+    layout_backup = (settings.hud_layout as Dictionary).duplicate(true)
+    layout_selected = ""
+    layout_dragging = false
+    move_input = Vector2.ZERO
+    joy_touch_id = -1
+    look_touch_id = -1
+    # 编辑中按钮不触发原功能：关掉鼠标过滤，触摸统一走编辑拖动
+    for key in hud_buttons.keys():
+        (hud_buttons[key] as Button).mouse_filter = Control.MOUSE_FILTER_IGNORE
+    interact_btn.visible = true
+    layout_bar.visible = true
+    layout_highlight.visible = false
+    layout_selected_label.text = "拖动摇杆/按钮到想要的位置，点选后可调大小和透明度"
+    toast("布局调整：拖动控件，保存后生效")
+
+func exit_layout_edit(save: bool) -> void:
+    if save:
+        save_settings()
+        toast("布局已保存")
+    else:
+        settings.hud_layout = layout_backup.duplicate(true)
+        toast("已取消布局调整")
+    layout_editing = false
+    layout_dragging = false
+    layout_selected = ""
+    for key in hud_buttons.keys():
+        (hud_buttons[key] as Button).mouse_filter = Control.MOUSE_FILTER_STOP
+    layout_bar.visible = false
+    layout_highlight.visible = false
+    interact_btn.visible = false
+    layout_hud()
+
+func handle_layout_edit_input(event: InputEvent) -> void:
+    if event is InputEventScreenTouch:
+        var t := event as InputEventScreenTouch
+        if t.pressed:
+            if is_position_over_gui(t.position):
+                return  # 编辑栏按钮/滑杆的触摸归 GUI
+            # 逆序命中（后画的在上层）
+            for i in range(LAYOUT_KEYS.size() - 1, -1, -1):
+                var key: String = LAYOUT_KEYS[i]
+                var ctrl := layout_control(key)
+                if ctrl.visible and ctrl.get_global_rect().has_point(t.position):
+                    layout_selected = key
+                    layout_dragging = true
+                    layout_drag_offset = t.position - (ctrl.position + ctrl.size * 0.5)
+                    var entry := ensure_layout_entry(key)
+                    layout_size_slider.set_value_no_signal(float(entry.get("scale", 1.0)))
+                    layout_alpha_slider.set_value_no_signal(float(entry.get("alpha", 1.0)))
+                    layout_selected_label.text = "已选中「%s」，拖动移动，滑杆调大小/透明度" % LAYOUT_NAMES[key]
+                    update_layout_highlight()
+                    return
+        else:
+            layout_dragging = false
+    elif event is InputEventScreenDrag and layout_dragging and layout_selected != "":
+        get_viewport().set_input_as_handled()
+        var dr := event as InputEventScreenDrag
+        var vp := get_viewport().get_visible_rect().size
+        var ctrl := layout_control(layout_selected)
+        var center := dr.position - layout_drag_offset
+        center.x = clampf(center.x, ctrl.size.x * 0.5, vp.x - ctrl.size.x * 0.5)
+        center.y = clampf(center.y, ctrl.size.y * 0.5, vp.y - ctrl.size.y * 0.5)
+        var entry := ensure_layout_entry(layout_selected)
+        entry["cx"] = center.x / vp.x
+        entry["cy"] = center.y / vp.y
+        layout_hud()
+        update_layout_highlight()
+
+func update_layout_highlight() -> void:
+    if layout_selected == "" or not layout_editing:
+        layout_highlight.visible = false
+        return
+    var ctrl := layout_control(layout_selected)
+    layout_highlight.visible = true
+    layout_highlight.position = ctrl.position - Vector2(6, 6)
+    layout_highlight.size = ctrl.size + Vector2(12, 12)
+
+## 面板居中（layout_bar 为顶部居中）：按内容最小尺寸定大小，
+## 直接写 offset（锚点在屏幕中心），不同比例/尺寸变化都居中不溢出。
+func center_panel(panel: PanelContainer) -> void:
+    if not panel.visible:
+        return
+    panel.reset_size()
+    var sz := panel.size
+    var vp := get_viewport().get_visible_rect().size
+    sz.x = minf(sz.x, vp.x - 24.0)
+    sz.y = minf(sz.y, vp.y - 24.0)
+    panel.offset_left = -sz.x * 0.5
+    panel.offset_right = sz.x * 0.5
+    if bool(panel.get_meta("center_top", false)):
+        panel.offset_top = 14.0 + safe_insets.y - vp.y * 0.5
+    else:
+        panel.offset_top = -sz.y * 0.5
+    panel.offset_bottom = panel.offset_top + sz.y
+
+func center_photo_bar() -> void:
+    if not photo_bar.visible:
+        return
+    photo_bar.reset_size()
+    var vp := get_viewport().get_visible_rect().size
+    photo_bar.position = Vector2((vp.x - photo_bar.size.x) * 0.5,
+        vp.y - safe_insets.w - 28.0 - photo_bar.size.y)
+
+func build_menu_panel() -> void:
+    var parts := panel_box("菜单")
+    menu_panel = parts[0]
+    var grid := GridContainer.new()
+    grid.columns = 2
+    grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    grid.add_theme_constant_override("h_separation", 14)
+    grid.add_theme_constant_override("v_separation", 14)
+    parts[1].add_child(grid)
+    make_button("换图", grid, func() -> void:
+        menu_panel.visible = false
+        pick_pictures(), 26).custom_minimum_size = Vector2(210, 64)
+    make_button("电视", grid, func() -> void:
+        menu_panel.visible = false
+        tv_panel.visible = true, 26).custom_minimum_size = Vector2(210, 64)
+    make_button("音乐", grid, func() -> void:
+        menu_panel.visible = false
+        pick_music(), 26).custom_minimum_size = Vector2(210, 64)
+    make_button("拍照", grid, func() -> void:
+        menu_panel.visible = false
+        enter_photo_mode(), 26).custom_minimum_size = Vector2(210, 64)
+    make_button("设置", grid, func() -> void:
+        menu_panel.visible = false
+        settings_panel.visible = true, 26).custom_minimum_size = Vector2(210, 64)
+    make_button("重看引导", grid, func() -> void:
+        menu_panel.visible = false
+        show_guide(), 26).custom_minimum_size = Vector2(210, 64)
+    make_button("关闭", parts[1], func() -> void: menu_panel.visible = false)
 
 func panel_box(title: String) -> Array:
     var panel := PanelContainer.new()
@@ -805,12 +1505,18 @@ func panel_box(title: String) -> Array:
     sb.content_margin_top = 20
     sb.content_margin_bottom = 20
     panel.add_theme_stylebox_override("panel", sb)
+    panel.mouse_filter = Control.MOUSE_FILTER_STOP
     panel.visible = false
     ui_layer.add_child(panel)
+    panel.visibility_changed.connect(func() -> void:
+        if panel.visible:
+            center_panel.call_deferred(panel))
     var vbox := VBoxContainer.new()
+    vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
     vbox.add_theme_constant_override("separation", 14)
     panel.add_child(vbox)
     var label := Label.new()
+    label.mouse_filter = Control.MOUSE_FILTER_IGNORE
     label.text = title
     label.add_theme_font_size_override("font_size", 30)
     label.add_theme_color_override("font_color", Color.WHITE)
@@ -821,8 +1527,8 @@ func panel_box(title: String) -> Array:
 func build_action_panel() -> void:
     var parts := panel_box("动作")
     action_panel = parts[0]
-    action_panel.position = Vector2(-300, -230)
     var grid := GridContainer.new()
+    grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
     grid.columns = 5
     grid.add_theme_constant_override("h_separation", 12)
     grid.add_theme_constant_override("v_separation", 12)
@@ -842,19 +1548,21 @@ var tv_pause_btn: Button
 func build_tv_panel() -> void:
     var parts := panel_box("电视遥控器")
     tv_panel = parts[0]
-    tv_panel.position = Vector2(-320, -210)
     tv_title_label = Label.new()
+    tv_title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
     tv_title_label.add_theme_font_size_override("font_size", 24)
     tv_title_label.add_theme_color_override("font_color", Color(0.85, 0.9, 1))
     tv_title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
     parts[1].add_child(tv_title_label)
     var row := HBoxContainer.new()
+    row.mouse_filter = Control.MOUSE_FILTER_IGNORE
     row.add_theme_constant_override("separation", 12)
     parts[1].add_child(row)
     make_button("上一集", row, func() -> void: tv_next(-1))
     tv_pause_btn = make_button("暂停", row, toggle_tv_pause)
     make_button("下一集", row, func() -> void: tv_next(1))
     var row2 := HBoxContainer.new()
+    row2.mouse_filter = Control.MOUSE_FILTER_IGNORE
     row2.add_theme_constant_override("separation", 12)
     parts[1].add_child(row2)
     make_button("添加视频", row2, pick_videos)
@@ -880,15 +1588,18 @@ func update_tv_panel() -> void:
 var setting_value_labels := {}
 func setting_row(parent: Node, key: String, title: String, options: Array) -> void:
     var row := HBoxContainer.new()
+    row.mouse_filter = Control.MOUSE_FILTER_IGNORE
     row.add_theme_constant_override("separation", 14)
     parent.add_child(row)
     var label := Label.new()
+    label.mouse_filter = Control.MOUSE_FILTER_IGNORE
     label.text = title
-    label.custom_minimum_size = Vector2(150, 50)
+    label.custom_minimum_size = Vector2(190, 50)
     label.add_theme_font_size_override("font_size", 26)
     label.add_theme_color_override("font_color", Color.WHITE)
     row.add_child(label)
     var val := Label.new()
+    val.mouse_filter = Control.MOUSE_FILTER_IGNORE
     val.custom_minimum_size = Vector2(170, 50)
     val.add_theme_font_size_override("font_size", 26)
     val.add_theme_color_override("font_color", Color(1, 0.9, 0.6))
@@ -911,14 +1622,16 @@ func refresh_setting_labels() -> void:
 func build_settings_panel() -> void:
     var parts := panel_box("设置")
     settings_panel = parts[0]
-    settings_panel.position = Vector2(-330, -320)
     var scroll := ScrollContainer.new()
     scroll.custom_minimum_size = Vector2(600, 470)
     parts[1].add_child(scroll)
     var vbox := VBoxContainer.new()
+    vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
     vbox.add_theme_constant_override("separation", 10)
     scroll.add_child(vbox)
     setting_row(vbox, "quality", "画质", ["流畅", "均衡", "高清"])
+    setting_row(vbox, "joy_sens", "摇杆灵敏度", ["低", "中", "高"])
+    setting_row(vbox, "cam_sens", "镜头灵敏度", ["低", "中", "高"])
     setting_row(vbox, "outfit", "服装", ["深蓝经典", "灰西装红格", "黑西装蓝格"])
     setting_row(vbox, "hairstyle", "发型", ["披发", "双马尾", "单马尾"])
     setting_row(vbox, "theme", "房间主题", ["温馨复古", "现代简洁", "粉色少女", "夜晚氛围"])
@@ -926,6 +1639,7 @@ func build_settings_panel() -> void:
     setting_row(vbox, "daytime", "昼夜", ["夜晚", "白天"])
     setting_row(vbox, "cat", "小猫", ["隐藏", "显示"])
     var row := HBoxContainer.new()
+    row.mouse_filter = Control.MOUSE_FILTER_IGNORE
     row.add_theme_constant_override("separation", 12)
     vbox.add_child(row)
     make_button("音乐暂停/播放", row, func() -> void:
@@ -936,25 +1650,37 @@ func build_settings_panel() -> void:
     make_button("重看引导", row, func() -> void:
         settings_panel.visible = false
         show_guide(), 24)
+    make_button("布局调整", row, func() -> void:
+        settings_panel.visible = false
+        enter_layout_edit(), 24)
     make_button("关闭", parts[1], func() -> void: settings_panel.visible = false)
     refresh_setting_labels()
 
 func build_viewer() -> void:
     viewer = Control.new()
     viewer.set_anchors_preset(Control.PRESET_FULL_RECT)
+    viewer.mouse_filter = Control.MOUSE_FILTER_IGNORE
     viewer.visible = false
     ui_layer.add_child(viewer)
     var bg := ColorRect.new()
     bg.color = Color(0, 0, 0, 0.94)
     bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+    # bg 吃掉鼠标事件，挡住查看器下方的 HUD 按钮；触摸拖动/捏合走
+    # _input 的 ScreenTouch/Drag，不受影响。
+    bg.mouse_filter = Control.MOUSE_FILTER_STOP
     viewer.add_child(bg)
     viewer_tex = TextureRect.new()
+    viewer_tex.mouse_filter = Control.MOUSE_FILTER_IGNORE
     viewer_tex.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
     viewer_tex.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
     viewer.add_child(viewer_tex)
     var close_btn := make_button("关闭", viewer, func() -> void: viewer.visible = false)
     close_btn.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-    close_btn.position = Vector2(-140, 20)
+    close_btn.offset_left = -140
+    close_btn.offset_right = -20
+    close_btn.offset_top = 20
+    close_btn.offset_bottom = 76
+    close_btn.pivot_offset = Vector2(60, 28)
     var change_btn := make_button("换这张", viewer, func() -> void:
         var slot := viewer_index
         var filters := PackedStringArray(["*.jpg,*.jpeg,*.png,*.webp;图片;image/jpeg,image/png,image/webp"])
@@ -962,34 +1688,31 @@ func build_viewer() -> void:
             DisplayServer.FILE_DIALOG_MODE_OPEN_FILE, filters,
             func(status: bool, paths: PackedStringArray, _i: int) -> void:
                 if status and not paths.is_empty():
-                    var src := paths[0]
-                    var ext := src.get_extension().to_lower()
-                    if ext == "":
-                        ext = "jpg"
-                    for e in ["jpg", "jpeg", "png", "webp"]:
-                        var old := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, e]
-                        if FileAccess.file_exists(old):
-                            DirAccess.remove_absolute(old)
-                    var dest := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, ext]
-                    if copy_file(src, dest):
-                        gallery_paths[slot] = dest
-                        refresh_picture(slot)
-                        update_viewer_image()))
+                    if import_picture_slot(slot, paths[0]):
+                        update_viewer_image()
+                        toast("已换上新照片")
+                    else:
+                        toast("照片导入失败，旧图保留")))
     change_btn.set_anchors_preset(Control.PRESET_TOP_LEFT)
-    change_btn.position = Vector2(20, 20)
+    change_btn.offset_left = 20
+    change_btn.offset_right = 150
+    change_btn.offset_top = 20
+    change_btn.offset_bottom = 76
+    change_btn.pivot_offset = Vector2(65, 28)
 
 var guide_label: Label
 func build_guide() -> void:
     var parts := panel_box("新手引导")
     guide_panel = parts[0]
-    guide_panel.position = Vector2(-360, -200)
     guide_label = Label.new()
+    guide_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
     guide_label.custom_minimum_size = Vector2(660, 130)
     guide_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
     guide_label.add_theme_font_size_override("font_size", 28)
     guide_label.add_theme_color_override("font_color", Color.WHITE)
     parts[1].add_child(guide_label)
     var row := HBoxContainer.new()
+    row.mouse_filter = Control.MOUSE_FILTER_IGNORE
     row.add_theme_constant_override("separation", 14)
     parts[1].add_child(row)
     make_button("跳过", row, finish_guide)
@@ -1012,8 +1735,8 @@ func finish_guide() -> void:
 
 func build_photo_bar() -> void:
     photo_bar = HBoxContainer.new()
-    photo_bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-    photo_bar.position = Vector2(-260, -92)
+    photo_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    photo_bar.set_anchors_preset(Control.PRESET_TOP_LEFT)
     photo_bar.add_theme_constant_override("separation", 14)
     photo_bar.visible = false
     ui_layer.add_child(photo_bar)
@@ -1030,7 +1753,9 @@ func enter_photo_mode() -> void:
     action_panel.visible = false
     settings_panel.visible = false
     tv_panel.visible = false
+    menu_panel.visible = false
     photo_bar.visible = true
+    center_photo_bar.call_deferred()
     toast("拍照模式：拖动找角度，点摆姿势")
 
 func exit_photo_mode() -> void:
@@ -1084,11 +1809,13 @@ func update_interact_button() -> void:
         best = "sofa"
     else:
         for c in candidates:
-            var d: float = p.distance_to(c[1])
+            # XZ 平面距离：台灯/电视的标记点在 1.55m 高，3D 距离会让
+            # 互动半径实际只剩一小圈，站到跟前也不出按钮。
+            var d: float = Vector2(p.x, p.z).distance_to(Vector2(c[1].x, c[1].z))
             if d < best_d:
                 best_d = d
                 best = c[0]
-        if cat.visible and p.distance_to(cat.position) < 1.3:
+        if cat.visible and Vector2(p.x, p.z).distance_to(Vector2(cat.position.x, cat.position.z)) < 1.3:
             best = "cat"
     current_interact = best
     interact_btn.visible = best != ""
@@ -1132,7 +1859,10 @@ func sit_down() -> void:
     character.rotation.y = t.basis.get_euler().y
     character.set_sitting(true)
     cam_yaw = character.rotation.y
+    cam_yaw_target = cam_yaw
     cam_pitch = -0.05
+    cam_pitch_target = cam_pitch
+    move_vel = Vector3.ZERO
     toast("坐下看电视")
 
 func stand_up() -> void:

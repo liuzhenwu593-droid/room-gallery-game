@@ -104,6 +104,32 @@ class RoomVideoPlugin(godot: Godot) : GodotPlugin(godot) {
         return GallerySaver.save(act.applicationContext, pngBytes, filename)
     }
 
+    /**
+     * 把文件选择器返回的 content:// URI 复制到绝对路径 destAbs
+     * （主逻辑传 OS.get_user_data_dir() + "/gallery/slot_00.jpg" 之类）。
+     * Godot FileAccess 打不开 content://，选图/选视频/选音乐都必须先经此复制。
+     * 成功返回 true；失败返回 false 且不留残片。
+     */
+    @UsedByGodot
+    fun copy_uri_to_file(uri: String, destAbs: String): Boolean {
+        val act = activity ?: return false
+        return UriCopy.copyToFile(act.applicationContext, uri, destAbs)
+    }
+
+    /** content:// 的显示名（如 "IMG_0001.jpg"），推断扩展名用；查不到返回 ""。 */
+    @UsedByGodot
+    fun get_display_name(uri: String): String {
+        val act = activity ?: return ""
+        return UriCopy.displayName(act.applicationContext, uri)
+    }
+
+    /** content:// 的 MIME 类型（如 "video/mp4"），推断扩展名用；查不到返回 ""。 */
+    @UsedByGodot
+    fun get_mime_type(uri: String): String {
+        val act = activity ?: return ""
+        return UriCopy.mimeType(act.applicationContext, uri)
+    }
+
     // ---- 附加接口（主逻辑可选使用） -------------------------------------
 
     /** 是否循环播放，默认 true。视频列表轮播时主逻辑应设 false 后轮询 is_playing()。 */

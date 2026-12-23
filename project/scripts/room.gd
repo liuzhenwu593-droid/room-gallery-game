@@ -45,6 +45,12 @@ var _mats: Dictionary = {} ## role -> StandardMaterial3D（主题换色用）
 var _pictures: Array[MeshInstance3D] = []
 var _picture_areas: Array[Vector2] = []
 var _tv_area := Vector2(2.2, 1.24)
+var _tv_fill: MeshInstance3D ## TV cover 模糊填充层（contain 空余）
+var _tv_fill_mat: ShaderMaterial
+var _pendant_spot: SpotLight3D
+var _ao_blob_mat: StandardMaterial3D
+var _ao_strip_mat: StandardMaterial3D
+var _pic_glass_mat: StandardMaterial3D
 var _env: Environment
 var _sun: DirectionalLight3D
 var _pendant: OmniLight3D
@@ -54,6 +60,7 @@ var _gallery_spot: SpotLight3D
 var _tv_glow: OmniLight3D
 var _backdrop_mat: StandardMaterial3D
 var _shade_mat: StandardMaterial3D
+var _pend_shade_mat: StandardMaterial3D
 var _bulb_mat: StandardMaterial3D
 var _curtain_l: Node3D
 var _curtain_r: Node3D
@@ -126,11 +133,29 @@ func set_tv_texture(texture: Texture2D) -> void:
 		return
 	if texture == null:
 		tv_screen.visible = false
+		if _tv_fill:
+			_tv_fill.visible = false
 		return
 	tv_screen.visible = true
 	_fit_quad(tv_screen, _tv_area, texture)
 	var m := tv_screen.material_override as StandardMaterial3D
 	m.albedo_texture = texture
+	# cover 模糊填充层：同贴图铺满整屏、压暗+多抽头模糊，空余不再是纯黑
+	if _tv_fill and _tv_fill_mat:
+		_tv_fill.visible = true
+		var tw := float(maxi(texture.get_width(), 1))
+		var th := float(maxi(texture.get_height(), 1))
+		var tex_aspect := tw / th
+		var area_aspect := _tv_area.x / _tv_area.y
+		var uv_scale := Vector2.ONE
+		if tex_aspect > area_aspect:
+			uv_scale.x = area_aspect / tex_aspect
+		else:
+			uv_scale.y = tex_aspect / area_aspect
+		_tv_fill_mat.set_shader_parameter("tex", texture)
+		_tv_fill_mat.set_shader_parameter("uv_scale", uv_scale)
+		_tv_fill_mat.set_shader_parameter("uv_offset", (Vector2.ONE - uv_scale) * 0.5)
+		_tv_fill_mat.set_shader_parameter("texel", Vector2(1.0 / tw, 1.0 / th))
 
 ## 坐下时人物根节点位置/朝向：座面高约 0.50m，面朝电视(+X)。
 ## 人物前方为 -Z，故根节点绕 Y 转 -90°。
@@ -216,8 +241,35 @@ func _mat(color: Color, roughness := 0.9, tex_path := "", uv := Vector2.ONE,
 	m.metallic = metallic
 	if tex_path != "":
 		m.albedo_texture = _tex(TEX + tex_path)
-		m.set("texture_repeat", 1) # TextureRepeat.ENABLED（枚举类型未暴露给脚本）
+		m.set("texture_repeat", 1) # TextureRepeat.ENABLED
+		m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 		m.uv1_scale = Vector3(uv.x, uv.y, 1.0)
+	return m
+
+## CC0 PBR 套装（assets/textures/pbr/<prefix>_{diff,nor,rough}.jpg，见 textures/README.md）。
+## roughness 为贴图乘数；color 为染色（布料/墙面/地毯 diffuse 已去色提亮）。
+func _pbr(color: Color, prefix: String, uv: Vector2, rough_mult := 1.0,
+		normal_scale := 1.0, specular := 0.5) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.albedo_texture = _tex(TEX + "pbr/" + prefix + "_diff.jpg")
+	m.normal_enabled = true
+	m.normal_texture = _tex(TEX + "pbr/" + prefix + "_nor.jpg")
+	m.normal_scale = normal_scale
+	m.roughness = rough_mult
+	m.roughness_texture = _tex(TEX + "pbr/" + prefix + "_rough.jpg")
+	m.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_RED
+	m.metallic = 0.0
+	m.metallic_specular = specular
+	m.set("texture_repeat", 1) # TextureRepeat.ENABLED
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	m.uv1_scale = Vector3(uv.x, uv.y, 1.0)
+	return m
+
+func _role_pbr(role: String, color: Color, prefix: String, uv: Vector2,
+		rough_mult := 1.0, normal_scale := 1.0, specular := 0.5) -> StandardMaterial3D:
+	var m := _pbr(color, prefix, uv, rough_mult, normal_scale, specular)
+	_mats[role] = m
 	return m
 
 func _role(role: String, color: Color, roughness := 0.9, tex_path := "",
@@ -227,31 +279,64 @@ func _role(role: String, color: Color, roughness := 0.9, tex_path := "",
 	return m
 
 func _make_materials() -> void:
-	_role("wall_main", Color(0.93, 0.86, 0.74), 0.95, "wall_plaster.png", Vector2(3, 1.4))
-	_role("wall_accent", Color(0.17, 0.31, 0.29), 0.95, "wall_plaster.png", Vector2(3, 1.4))
-	_role("ceiling", Color(0.96, 0.94, 0.90), 0.97, "wall_plaster.png", Vector2(3, 2.4))
-	_role("trim", Color(0.95, 0.92, 0.86), 0.8)
-	_role("floor", Color(1, 0.96, 0.90), 0.62, "wood_floor.png", Vector2(1.7, 1.35))
-	_role("wood_dark", Color(1, 0.94, 0.88), 0.7, "wood_dark.png", Vector2(2.4, 1.2))
-	_role("wood_mid", Color(0.66, 0.47, 0.32), 0.72)
-	_role("sofa", Color(0.60, 0.14, 0.13), 0.96, "fabric.png", Vector2(3, 3))
-	_role("sofa_dark", Color(0.48, 0.11, 0.11), 0.96, "fabric.png", Vector2(3, 3))
-	_role("rug", Color(1, 1, 1), 0.98, "rug.png")
-	_role("curtain", Color(0.72, 0.38, 0.18), 0.95, "curtain.png", Vector2(2, 1.6))
+	# 墙面：white_plaster_02 normal/rough + 主题色（diffuse 已提亮去色，只留微 mottling）
+	_role_pbr("wall_main", Color(0.97, 0.91, 0.81), "wall", Vector2(3.5, 1.6), 1.0, 0.35, 0.25)
+	_role_pbr("wall_accent", Color(0.13, 0.25, 0.23), "wall", Vector2(3.5, 1.6), 1.0, 0.35, 0.25)
+	_role_pbr("ceiling", Color(0.98, 0.96, 0.92), "wall", Vector2(4, 3), 1.0, 0.18, 0.2)
+	_role("trim", Color(0.94, 0.90, 0.84), 0.72)
+	# 地板：laminate_floor_02 暖橡木 + 清漆薄层反光（Mobile 生效，Compatibility 忽略）
+	var floor_mat := _role_pbr("floor", Color(0.94, 0.88, 0.80), "floor",
+		Vector2(4.2, 3.4), 1.65, 0.65, 0.35)
+	floor_mat.clearcoat_enabled = true
+	floor_mat.clearcoat = 0.14
+	floor_mat.clearcoat_roughness = 0.5
+	# 家具木：wood_table_001 深胡桃；wood_mid 用 >1 染色提亮成中色橡木
+	_role_pbr("wood_dark", Color(1.32, 1.30, 1.24), "wood", Vector2(2.2, 2.2), 0.9, 0.45, 0.5)
+	_role_pbr("wood_mid", Color(2.15, 1.72, 1.32), "wood", Vector2(2.2, 2.2), 0.9, 0.45, 0.5)
+	# 沙发/抱枕：cotton_jersey 去色布纹 + 酒红等主题染色
+	_role_pbr("sofa", Color(0.38, 0.09, 0.10), "fabric", Vector2(1.7, 1.7), 1.0, 1.15, 0.22)
+	_role_pbr("sofa_dark", Color(0.30, 0.07, 0.08), "fabric", Vector2(1.7, 1.7), 1.0, 1.15, 0.22)
+	# 地毯：dirty_carpet 纹理基底染色 + 几何边框图案（见 _build_shell）
+	_role_pbr("rug", Color(0.44, 0.15, 0.15), "carpet", Vector2(5, 6), 1.0, 1.6, 0.18)
+	_role("rug_border", Color(0.76, 0.62, 0.42), 0.95)
+	# 窗帘：rough_linen 亚麻纹
+	_role_pbr("curtain", Color(0.60, 0.34, 0.21), "linen", Vector2(3.5, 4.5), 1.0, 1.0, 0.2)
 	(_mats["curtain"] as StandardMaterial3D).cull_mode = BaseMaterial3D.CULL_DISABLED
-	_role("pillow_a", Color(0.88, 0.64, 0.22), 0.95, "fabric.png", Vector2(2, 2))
-	_role("pillow_b", Color(0.20, 0.45, 0.46), 0.95, "fabric.png", Vector2(2, 2))
-	_role("pillow_c", Color(0.94, 0.89, 0.80), 0.95, "fabric.png", Vector2(2, 2))
-	_role("plaid", Color(1, 1, 1), 0.97, "plaid.png", Vector2(0.9, 0.9))
-	_role("brass", Color(0.78, 0.60, 0.32), 0.42, "", Vector2.ONE, 0.35)
-	_role("black", Color(0.07, 0.07, 0.09), 0.55)
-	_role("dark_metal", Color(0.22, 0.22, 0.25), 0.5, "", Vector2.ONE, 0.25)
-	_role("ceramic", Color(0.94, 0.92, 0.88), 0.35)
-	_role("pot", Color(0.62, 0.36, 0.26), 0.85)
-	_role("leaf_a", Color(0.20, 0.46, 0.26), 0.9)
-	_role("leaf_b", Color(0.30, 0.58, 0.32), 0.9)
-	_role("leaf_c", Color(0.14, 0.36, 0.22), 0.9)
-	_role("paper", Color(0.96, 0.93, 0.86), 0.95)
+	_role_pbr("pillow_a", Color(0.68, 0.48, 0.22), "fabric", Vector2(1.3, 1.3), 1.0, 1.1, 0.22)
+	_role_pbr("pillow_b", Color(0.19, 0.40, 0.40), "fabric", Vector2(1.3, 1.3), 1.0, 1.1, 0.22)
+	_role_pbr("pillow_c", Color(0.93, 0.88, 0.79), "fabric", Vector2(1.3, 1.3), 1.0, 1.1, 0.22)
+	_role("plaid", Color(0.96, 0.94, 0.92), 0.97, "plaid.png", Vector2(0.9, 0.9))
+	_role("brass", Color(0.72, 0.53, 0.27), 0.34, "", Vector2.ONE, 0.85)
+	_role("black", Color(0.06, 0.06, 0.075), 0.45)
+	_role("dark_metal", Color(0.20, 0.20, 0.23), 0.42, "", Vector2.ONE, 0.7)
+	_role("ceramic", Color(0.93, 0.90, 0.85), 0.24)
+	_role_pbr("pot", Color(0.58, 0.34, 0.25), "wall", Vector2(2, 1), 1.0, 0.5, 0.3)
+	_role("leaf_a", Color(0.13, 0.32, 0.19), 0.66)
+	_role("leaf_b", Color(0.20, 0.42, 0.24), 0.66)
+	_role("leaf_c", Color(0.09, 0.26, 0.16), 0.7)
+	_role("paper", Color(0.95, 0.91, 0.83), 0.95)
+	for role in ["ceramic", "black"]:
+		(_mats[role] as StandardMaterial3D).metallic_specular = 0.65
+	# 接触阴影 / 墙角 AO 渐变（自制 alpha 贴图，补 Mobile 无 SSAO）
+	_ao_blob_mat = StandardMaterial3D.new()
+	_ao_blob_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_ao_blob_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_ao_blob_mat.albedo_texture = _tex(TEX + "ao_blob.png")
+	_ao_blob_mat.albedo_color = Color(1, 1, 1, 0.52)
+	_ao_blob_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	_ao_blob_mat.render_priority = 2
+	_ao_strip_mat = _ao_blob_mat.duplicate() as StandardMaterial3D
+	_ao_strip_mat.albedo_texture = _tex(TEX + "ao_strip.png")
+	_ao_strip_mat.albedo_color = Color(1, 1, 1, 0.42)
+	_ao_strip_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	# 画框玻璃微反光
+	_pic_glass_mat = StandardMaterial3D.new()
+	_pic_glass_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_pic_glass_mat.albedo_color = Color(0.85, 0.92, 1.0, 0.07)
+	_pic_glass_mat.roughness = 0.06
+	_pic_glass_mat.metallic = 0.85
+	_pic_glass_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	_pic_glass_mat.render_priority = 3
 
 # ------------------------------------------------------------------ 几何小工具
 
@@ -385,6 +470,17 @@ func _quad(parent: Node, node_name: String, pos: Vector3, size: Vector2,
 	parent.add_child(mi)
 	return mi
 
+## 接触阴影贴花（家具底下柔边暗斑，补无 SSAO 的悬浮感）。
+func _contact_shadow(parent: Node, pos: Vector3, size: Vector2) -> void:
+	var q := _quad(parent, "ContactShadow", pos, size, _ao_blob_mat,
+		Vector3(-90, 0, 0))
+	q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+## 墙面 AO 渐变条（贴墙 quad，alpha 向下渐强）。
+func _ao_strip(parent: Node, pos: Vector3, size: Vector2, rot_deg: Vector3) -> void:
+	var q := _quad(parent, "AoStrip", pos, size, _ao_strip_mat, rot_deg)
+	q.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
 # ------------------------------------------------------------------ 房间壳
 
 func _build_shell() -> void:
@@ -399,8 +495,9 @@ func _build_shell() -> void:
 	plane.size = Vector2(ROOM_W, ROOM_D)
 	plane.material = _mats["floor"]
 	floor_mi.mesh = plane
+	floor_mi.position.y = 0.006 # 高于底板顶面，避免 z-fighting 露出底板木纹
 	root.add_child(floor_mi)
-	_box(root, "FloorSlab", Vector3(0, -0.06, 0), Vector3(ROOM_W + 0.3, 0.12, ROOM_D + 0.3),
+	_box(root, "FloorSlab", Vector3(0, -0.065, 0), Vector3(ROOM_W + 0.3, 0.12, ROOM_D + 0.3),
 		_mats["wood_mid"])
 	# 天花板 + 横梁
 	_box(root, "Ceiling", Vector3(0, ROOM_H + 0.06, 0),
@@ -442,7 +539,38 @@ func _build_shell() -> void:
 	rug.position = Vector3(1.5, 0.012, 0)
 	root.add_child(rug)
 	_box(root, "RugEdge", Vector3(1.5, 0.004, 0), Vector3(3.0, 0.008, 3.6),
-		_mat(Color(0.45, 0.2, 0.18), 0.98))
+		_mat(Color(0.30, 0.13, 0.12), 0.98))
+	# 地毯图案：双线边框 + 菱形纹（几何薄片，主题色 rug_border）
+	var border := _mats["rug_border"] as Material
+	for inset in [0.10, 0.24]:
+		var bw: float = 2.95 - inset * 2
+		var bd: float = 3.55 - inset * 2
+		var lw := 0.035 if inset < 0.2 else 0.02
+		_box(root, "RugLine", Vector3(1.5, 0.016, -bd / 2), Vector3(bw, 0.006, lw), border)
+		_box(root, "RugLine", Vector3(1.5, 0.016, bd / 2), Vector3(bw, 0.006, lw), border)
+		_box(root, "RugLine", Vector3(1.5 - bw / 2, 0.016, 0), Vector3(lw, 0.006, bd), border)
+		_box(root, "RugLine", Vector3(1.5 + bw / 2, 0.016, 0), Vector3(lw, 0.006, bd), border)
+	for i in 9: # 长边菱形纹
+		var dz := -1.44 + i * 0.36
+		for dx in [1.5 - 1.305, 1.5 + 1.305]:
+			_box(root, "RugDiamond", Vector3(dx, 0.016, dz), Vector3(0.085, 0.006, 0.085),
+				border, Vector3(0, 45, 0))
+	for i in 7: # 短边菱形纹
+		var dx2 := 0.42 + i * 0.36
+		for dz2 in [-1.605, 1.605]:
+			_box(root, "RugDiamond", Vector3(dx2, 0.016, dz2), Vector3(0.085, 0.006, 0.085),
+				border, Vector3(0, 45, 0))
+	# 墙脚 AO + 北墙墙角渐变
+	_ao_strip(root, Vector3(0, 0.30, -2.79), Vector2(ROOM_W, 0.6), Vector3.ZERO)
+	_ao_strip(root, Vector3(-3.49, 0.30, 0), Vector2(ROOM_D, 0.6), Vector3(0, 90, 0))
+	_ao_strip(root, Vector3(3.49, 0.30, 0), Vector2(ROOM_D, 0.6), Vector3(0, -90, 0))
+	_ao_strip(root, Vector3(1.95, 0.30, 2.79), Vector2(3.1, 0.6), Vector3(0, 180, 0))
+	_ao_strip(root, Vector3(-3.22, ROOM_H / 2, -2.79), Vector2(ROOM_H, 0.55),
+		Vector3(0, 0, -90))
+	_ao_strip(root, Vector3(3.22, ROOM_H / 2, -2.79), Vector2(ROOM_H, 0.55),
+		Vector3(0, 0, 90))
+	_ao_strip(root, Vector3(0, ROOM_H - 0.28, -2.79), Vector2(ROOM_W, 0.55),
+		Vector3(0, 0, 180))
 
 func _build_window() -> void:
 	var root := _node(self, "Window", Vector3.ZERO)
@@ -460,9 +588,10 @@ func _build_window() -> void:
 	# 玻璃（微蓝透明）
 	var glass_mat := StandardMaterial3D.new()
 	glass_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	glass_mat.albedo_color = Color(0.75, 0.88, 0.98, 0.10)
-	glass_mat.roughness = 0.08
-	glass_mat.metallic = 0.4
+	glass_mat.albedo_color = Color(0.75, 0.88, 0.98, 0.08)
+	glass_mat.roughness = 0.05
+	glass_mat.metallic = 0.9
+	glass_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 	_quad(root, "Glass", Vector3(-1.0, 1.65, 2.83), Vector2(2.8, 1.9), glass_mat,
 		Vector3(0, 180, 0))
 	# 天气玻璃效果层（雨滴/霜花，贴在玻璃内侧）
@@ -500,8 +629,15 @@ func _build_window() -> void:
 	_curtain_r = _curtain_panel(root, "CurtainR", Vector3(0.28, 1.70, 2.60))
 	var sheer_mat := StandardMaterial3D.new()
 	sheer_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	sheer_mat.albedo_color = Color(1, 0.99, 0.96, 0.16)
+	sheer_mat.albedo_color = Color(1, 0.99, 0.96, 0.20)
+	sheer_mat.albedo_texture = _tex(TEX + "pbr/linen_diff.jpg")
+	sheer_mat.normal_enabled = true
+	sheer_mat.normal_texture = _tex(TEX + "pbr/linen_nor.jpg")
+	sheer_mat.set("texture_repeat", 1)
+	sheer_mat.uv1_scale = Vector3(7, 5, 1)
+	sheer_mat.roughness = 0.95
 	sheer_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	sheer_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 	var sheer := MeshInstance3D.new()
 	sheer.name = "Sheer"
 	sheer.mesh = _pleated_mesh(2.85, 2.02, 0.028, 26)
@@ -641,8 +777,11 @@ func _picture_frame(parent: Node, index: int, pos: Vector3, rot_y: float) -> voi
 	pic_mat.roughness = 0.85
 	pic_mat.emission_enabled = true
 	pic_mat.emission = Color(1, 1, 1)
-	pic_mat.emission_energy_multiplier = 0.32
+	pic_mat.emission_energy_multiplier = 0.16
 	var pic := _quad(g, "Image", Vector3(0, 0, 0.054), inner, pic_mat)
+	var glass := _quad(g, "Glass", Vector3(0, 0, 0.066), inner + Vector2(0.03, 0.03),
+		_pic_glass_mat)
+	glass.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_pictures.append(pic)
 	_picture_areas.append(inner)
 	# 画框上方黄铜射灯杆
@@ -672,10 +811,41 @@ func _build_tv_wall() -> void:
 	_box(root, "TvBody", Vector3(3.38, 1.66, 0), Vector3(0.07, 1.36, 2.36), _mats["black"])
 	_quad(root, "TvDarkBase", Vector3(3.342, 1.66, 0), _tv_area + Vector2(0.06, 0.06),
 		_mat(Color(0.03, 0.03, 0.045), 0.4), Vector3(0, -90, 0))
+	# cover 模糊填充（contain 空余）：同贴图铺满 + 压暗 + 9 抽头模糊
+	var fill_shader := Shader.new()
+	fill_shader.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled;
+uniform sampler2D tex : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
+uniform vec2 uv_scale = vec2(1.0);
+uniform vec2 uv_offset = vec2(0.0);
+uniform vec2 texel = vec2(0.001);
+uniform float dim = 0.40;
+void fragment() {
+	vec2 uv = UV * uv_scale + uv_offset;
+	vec2 r = texel * 14.0;
+	vec3 c = texture(tex, uv).rgb * 0.24;
+	c += texture(tex, uv + vec2(r.x, 0.0)).rgb * 0.12;
+	c += texture(tex, uv - vec2(r.x, 0.0)).rgb * 0.12;
+	c += texture(tex, uv + vec2(0.0, r.y)).rgb * 0.12;
+	c += texture(tex, uv - vec2(0.0, r.y)).rgb * 0.12;
+	c += texture(tex, uv + r).rgb * 0.07;
+	c += texture(tex, uv - r).rgb * 0.07;
+	c += texture(tex, uv + vec2(r.x, -r.y)).rgb * 0.07;
+	c += texture(tex, uv + vec2(-r.x, r.y)).rgb * 0.07;
+	ALBEDO = c * dim;
+}
+"""
+	_tv_fill_mat = ShaderMaterial.new()
+	_tv_fill_mat.shader = fill_shader
+	_tv_fill = _quad(root, "TvFillBlur", Vector3(3.340, 1.66, 0),
+		_tv_area + Vector2(0.06, 0.06), _tv_fill_mat, Vector3(0, -90, 0))
+	_tv_fill.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var screen_mat := StandardMaterial3D.new()
 	screen_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	tv_screen = _quad(root, "TvScreen", Vector3(3.338, 1.66, 0), _tv_area,
 		screen_mat, Vector3(0, -90, 0))
+	tv_screen.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# 回音壁
 	_box(root, "Soundbar", Vector3(3.30, 0.90, 0), Vector3(0.09, 0.07, 1.25), _mats["black"])
 	for i in 12:
@@ -685,6 +855,8 @@ func _build_tv_wall() -> void:
 	var cab := _node(root, "TvCabinet", Vector3(3.20, 0, 0))
 	_box(cab, "Body", Vector3(0, 0.36, 0), Vector3(0.48, 0.52, 2.85), _mats["wood_mid"])
 	_box(cab, "Top", Vector3(-0.01, 0.645, 0), Vector3(0.52, 0.045, 2.95), _mats["wood_dark"])
+	_box(cab, "DoorSeamBack", Vector3(-0.238, 0.36, 0), Vector3(0.012, 0.46, 2.80),
+		_mat(Color(0.05, 0.035, 0.03), 0.9))
 	for dz in [-0.95, 0.0, 0.95]:
 		_box(cab, "Door", Vector3(-0.245, 0.36, dz), Vector3(0.02, 0.42, 0.86),
 			_mats["wood_dark"])
@@ -708,6 +880,7 @@ func _build_tv_wall() -> void:
 		_cyl(root, "Candle", Vector3(3.24, 0.73, cz), 0.028, 0.028, 0.12, _mats["ceramic"])
 		_ball(root, "Flame", Vector3(3.24, 0.815, cz), Vector3(0.022, 0.04, 0.022),
 			strip_mat)
+	_contact_shadow(root, Vector3(3.12, 0.018, 0), Vector2(0.95, 3.35))
 	# 落地音响 ×2（电视两侧）
 	_speaker(root, Vector3(3.14, 0, -1.78))
 	_speaker(root, Vector3(3.14, 0, 1.78))
@@ -741,6 +914,19 @@ func _build_sofa(parent: Node, node_name: String, pos: Vector3, rot_y: float,
 		_rbox(g, "SeatCushion", Vector3(cx, 0.46, 0.10), Vector3(0.78, 0.25, 0.64), sofa)
 		_rbox(g, "BackCushion", Vector3(cx, 0.80, -0.30), Vector3(0.78, 0.62, 0.27), sofa,
 			Vector3(-9, 0, 0))
+		# 滚边：座垫前沿 + 靠背上沿（深色细管）
+		_cyl(g, "SeatPiping", Vector3(cx, 0.565, 0.405), 0.015, 0.015, 0.72,
+			sofa_dark, Vector3(0, 0, 90), 10)
+		_cyl(g, "BackPiping", Vector3(cx, 1.085, -0.375), 0.015, 0.015, 0.72,
+			sofa_dark, Vector3(0, 0, 90), 10)
+		# 靠背拉扣
+		for bx in [-0.19, 0.19]:
+			_ball(g, "TuftButton", Vector3(cx + bx, 0.82, -0.155),
+				Vector3(0.05, 0.05, 0.022), sofa_dark)
+	for i in seats - 1: # 座垫间缝线
+		var sx := (i - (seats - 2) / 2.0) * 0.82
+		_box(g, "SeatSeam", Vector3(sx, 0.50, 0.10), Vector3(0.018, 0.20, 0.58),
+			sofa_dark)
 	_rbox(g, "Backrest", Vector3(0, 0.72, -0.42), Vector3(length, 0.74, 0.26), sofa_dark,
 		Vector3(-7, 0, 0))
 	for i in seats: # 背面分格（从沙发背后看不单调）
@@ -752,6 +938,11 @@ func _build_sofa(parent: Node, node_name: String, pos: Vector3, rot_y: float,
 		_rbox(g, "Armrest", Vector3(ax, 0.55, 0), Vector3(0.28, 0.54, 1.0), sofa)
 		_cyl(g, "ArmRoll", Vector3(ax, 0.83, 0), 0.145, 0.145, 0.96, sofa,
 			Vector3(90, 0, 0), 20)
+		# 扶手前端圆饰面 + 中心扣
+		_cyl(g, "ArmCap", Vector3(ax, 0.60, 0.505), 0.125, 0.125, 0.03,
+			sofa_dark, Vector3(90, 0, 0), 24)
+		_ball(g, "ArmCapButton", Vector3(ax, 0.60, 0.525), Vector3(0.05, 0.05, 0.03),
+			sofa)
 	for lx in [-length / 2 + 0.14, length / 2 - 0.14]:
 		for lz in [-0.38, 0.38]:
 			_cyl(g, "Leg", Vector3(lx, 0.05, lz), 0.028, 0.020, 0.10, _mats["wood_dark"])
@@ -759,6 +950,11 @@ func _build_sofa(parent: Node, node_name: String, pos: Vector3, rot_y: float,
 
 func _build_sofa_set() -> void:
 	var root := _node(self, "SofaSet", Vector3.ZERO)
+	_contact_shadow(root, Vector3(0.45, 0.020, 0), Vector2(1.55, 3.35))
+	_contact_shadow(root, Vector3(1.78, 0.022, 0), Vector2(1.05, 1.75))
+	_contact_shadow(root, Vector3(2.42, 0.018, 2.02), Vector2(1.55, 1.55))
+	_contact_shadow(root, Vector3(0.45, 0.018, 1.68), Vector2(0.85, 0.85))
+	_contact_shadow(root, Vector3(-0.28, 0.016, 1.05), Vector2(0.75, 0.75))
 	var sofa := _build_sofa(root, "Sofa", Vector3(0.45, 0, 0), 90.0, 3)
 	# 抱枕（本地坐标：x 沿沙发长度，z 朝电视）
 	_rbox(sofa, "PillowA", Vector3(-0.88, 0.72, -0.08), Vector3(0.50, 0.50, 0.20),
@@ -781,6 +977,12 @@ func _build_sofa_set() -> void:
 	for lx in [-0.26, 0.26]:
 		for lz in [-0.56, 0.56]:
 			_cyl(table, "Leg", Vector3(lx, 0.20, lz), 0.024, 0.018, 0.40, _mats["wood_dark"])
+	_box(table, "DrawerSeam", Vector3(-0.285, 0.345, 0), Vector3(0.012, 0.13, 1.08),
+		_mat(Color(0.05, 0.035, 0.03), 0.9))
+	_box(table, "Drawer", Vector3(-0.292, 0.345, 0), Vector3(0.018, 0.115, 1.02),
+		_mats["wood_mid"])
+	_ball(table, "DrawerKnob", Vector3(-0.315, 0.345, 0), Vector3(0.04, 0.04, 0.04),
+		_mats["brass"])
 	_book_stack(table, Vector3(0, 0.445, -0.38), 2)
 	_box(table, "Remote", Vector3(0.12, 0.46, 0.30), Vector3(0.055, 0.018, 0.17),
 		_mats["black"], Vector3(0, 18, 0))
@@ -813,6 +1015,9 @@ func _build_furniture() -> void:
 	var root := _node(self, "Furniture", Vector3.ZERO)
 	_bookshelf(root, Vector3(-3.27, 0, 1.74), 90.0)
 	_floor_lamp(root, Vector3(-0.62, 0, -1.88))
+	for pp in [Vector3(-3.02, 0.016, -2.28), Vector3(3.02, 0.016, -2.30),
+			Vector3(1.02, 0.016, 2.38), Vector3(-3.05, 0.016, -0.95)]:
+		_contact_shadow(root, pp, Vector2(0.85, 0.85))
 	_plant(root, Vector3(-3.02, 0, -2.28), 1.55, false) # 西北角大绿植
 	_plant(root, Vector3(3.02, 0, -2.30), 1.35, false) # 东北角
 	_plant(root, Vector3(1.02, 0, 2.38), 1.15, false) # 窗边
@@ -834,8 +1039,15 @@ func _build_furniture() -> void:
 	# 吊灯（茶几上方）
 	var pend := _node(root, "Pendant", Vector3(1.78, 0, 0))
 	_cyl(pend, "Cord", Vector3(0, 2.80, 0), 0.008, 0.008, 0.60, _mats["black"], Vector3.ZERO, 8)
+	_pend_shade_mat = _pbr(Color(0.94, 0.87, 0.76), "linen", Vector2(6, 2),
+		0.9, 0.7, 0.25)
+	_pend_shade_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_pend_shade_mat.emission_enabled = true
+	_pend_shade_mat.emission = Color(1, 0.84, 0.60)
+	_pend_shade_mat.emission_texture = _tex(TEX + "pbr/linen_diff.jpg")
+	_pend_shade_mat.emission_energy_multiplier = 0.18
 	_cyl(pend, "Shade", Vector3(0, 2.44, 0), 0.085, 0.27, 0.24,
-		_mat(Color(0.94, 0.88, 0.78), 0.5), Vector3.ZERO, 32)
+		_pend_shade_mat, Vector3.ZERO, 32)
 	_cyl(pend, "ShadeRim", Vector3(0, 2.325, 0), 0.272, 0.272, 0.02, _mats["brass"],
 		Vector3.ZERO, 32)
 	_bulb_mat = StandardMaterial3D.new()
@@ -852,6 +1064,7 @@ func _build_furniture() -> void:
 			_mats["dark_metal"], Vector3(-38, 0, 0), 16)
 
 func _bookshelf(parent: Node, pos: Vector3, rot_y: float) -> void:
+	_contact_shadow(parent, pos + Vector3(0.10, 0.016, 0), Vector2(0.95, 1.85))
 	var g := _node(parent, "Bookshelf", pos, Vector3(0, rot_y, 0))
 	var w := 1.38
 	var h := 2.06
@@ -863,9 +1076,9 @@ func _bookshelf(parent: Node, pos: Vector3, rot_y: float) -> void:
 	_box(g, "Top", Vector3(0, h - 0.025, 0), Vector3(w, 0.05, depth), wood)
 	_box(g, "Bottom", Vector3(0, 0.10, 0), Vector3(w, 0.05, depth), wood)
 	_box(g, "Plinth", Vector3(0, 0.04, 0), Vector3(w - 0.06, 0.08, depth - 0.06), wood)
-	var book_cols := [Color(0.62, 0.22, 0.20), Color(0.20, 0.36, 0.52), Color(0.24, 0.48, 0.36),
-		Color(0.85, 0.62, 0.25), Color(0.48, 0.30, 0.55), Color(0.80, 0.72, 0.58),
-		Color(0.30, 0.30, 0.34), Color(0.72, 0.42, 0.28)]
+	var book_cols := [Color(0.52, 0.20, 0.18), Color(0.18, 0.31, 0.45), Color(0.21, 0.42, 0.32),
+		Color(0.74, 0.55, 0.24), Color(0.42, 0.27, 0.48), Color(0.72, 0.64, 0.51),
+		Color(0.27, 0.27, 0.31), Color(0.63, 0.38, 0.26)]
 	var shelf_ys := [0.125, 0.60, 1.07, 1.54]
 	for si in shelf_ys.size():
 		var sy: float = shelf_ys[si]
@@ -892,9 +1105,19 @@ func _bookshelf(parent: Node, pos: Vector3, rot_y: float) -> void:
 				var bw := _rng.randf_range(0.028, 0.052)
 				var bh := _rng.randf_range(0.24, 0.36)
 				var lean := 7.0 if _rng.randf() < 0.06 else 0.0
-				_box(g, "Book", Vector3(x + bw / 2, sy + bh / 2, _rng.randf_range(-0.02, 0.02)),
+				var bz := _rng.randf_range(-0.02, 0.02)
+				_box(g, "Book", Vector3(x + bw / 2, sy + bh / 2, bz),
 					Vector3(bw, bh, 0.22),
-					_mat(book_cols[_rng.randi_range(0, book_cols.size() - 1)], 0.85),
+					_mat(book_cols[_rng.randi_range(0, book_cols.size() - 1)], 0.82),
+					Vector3(0, 0, lean))
+				# 书脊色带 + 书名牌（正面 z=bz+0.11）
+				var band_mat: Material = _mats["brass"] if _rng.randf() < 0.5 else _mats["paper"]
+				for band_y in [0.16, 0.82]:
+					_box(g, "SpineBand",
+						Vector3(x + bw / 2, sy + bh * band_y, bz + 0.111),
+						Vector3(bw * 0.92, 0.014, 0.004), band_mat, Vector3(0, 0, lean))
+				_box(g, "SpinePlate", Vector3(x + bw / 2, sy + bh * 0.58, bz + 0.111),
+					Vector3(bw * 0.7, bh * 0.22, 0.004), _mats["paper"],
 					Vector3(0, 0, lean))
 				x += bw + 0.004
 	# 顶上藤篮
@@ -903,15 +1126,15 @@ func _bookshelf(parent: Node, pos: Vector3, rot_y: float) -> void:
 	_plant(g, Vector3(0.38, h, 0), 0.6, true)
 
 func _floor_lamp(parent: Node, pos: Vector3) -> void:
+	_contact_shadow(parent, pos + Vector3(0, 0.016, 0), Vector2(0.62, 0.62))
 	var g := _node(parent, "FloorLamp", pos)
 	_cyl(g, "Base", Vector3(0, 0.02, 0), 0.17, 0.19, 0.04, _mats["dark_metal"], Vector3.ZERO, 28)
 	_cyl(g, "Pole", Vector3(0, 0.82, 0), 0.017, 0.017, 1.58, _mats["brass"], Vector3.ZERO, 12)
-	_shade_mat = StandardMaterial3D.new()
-	_shade_mat.albedo_color = Color(0.97, 0.88, 0.72)
-	_shade_mat.roughness = 0.95
+	_shade_mat = _pbr(Color(0.97, 0.88, 0.72), "linen", Vector2(5, 2), 1.0, 0.8, 0.2)
 	_shade_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	_shade_mat.emission_enabled = true
 	_shade_mat.emission = Color(1, 0.82, 0.55)
+	_shade_mat.emission_texture = _tex(TEX + "pbr/linen_diff.jpg")
 	_shade_mat.emission_energy_multiplier = 0.9
 	_cyl(g, "Shade", Vector3(0, 1.66, 0), 0.17, 0.23, 0.34, _shade_mat, Vector3.ZERO, 32)
 	_cyl(g, "ShadeTrim", Vector3(0, 1.50, 0), 0.232, 0.232, 0.018, _mats["brass"],
@@ -932,17 +1155,23 @@ func _plant(parent: Node, pos: Vector3, scale_f: float, small: bool) -> void:
 	_cyl(g, "Trunk", Vector3(0, (pot_h + top) / 2, 0), 0.022, 0.032, top - pot_h,
 		_mat(Color(0.38, 0.27, 0.18), 0.95), Vector3(0, 0, 3), 10)
 	var leaf_mats: Array = [_mats["leaf_a"], _mats["leaf_b"], _mats["leaf_c"]]
-	var leaf_n := 36 if not small else 20
+	var leaf_n := 46 if not small else 24
+	var vein_mat := _mat(Color(0.30, 0.48, 0.28), 0.7)
 	for i in leaf_n:
 		var a := _rng.randf() * TAU
 		var rr := _rng.randf_range(0.04, 0.40)
 		var ly := top + _rng.randf_range(-0.10, 0.42) - rr * 0.55
 		var leaf_pos := Vector3(cos(a) * rr, ly, sin(a) * rr)
-		_ball(g, "Leaf", leaf_pos,
-			Vector3(_rng.randf_range(0.24, 0.40), 0.05, _rng.randf_range(0.13, 0.20)),
-			leaf_mats[i % 3],
+		var leaf_len := _rng.randf_range(0.22, 0.38)
+		var holder := _node(g, "LeafHolder", leaf_pos,
 			Vector3(_rng.randf_range(-38, 38), rad_to_deg(-a), _rng.randf_range(-30, 30)))
-	_ball(g, "CanopyCore", Vector3(0, top + 0.12, 0), Vector3(0.42, 0.36, 0.42),
+		_ball(holder, "Leaf", Vector3.ZERO,
+			Vector3(leaf_len, 0.045, _rng.randf_range(0.11, 0.18)),
+			leaf_mats[i % 3])
+		# 中央叶脉
+		_cyl(holder, "LeafVein", Vector3(0, 0.024, 0), 0.006, 0.006, leaf_len * 0.9,
+			vein_mat, Vector3(0, 0, 90), 6)
+	_ball(g, "CanopyCore", Vector3(0, top + 0.12, 0), Vector3(0.33, 0.29, 0.33),
 		_mats["leaf_c"])
 	for i in 5: # 分枝
 		var ba := i * TAU / 5.0 + 0.4
@@ -962,6 +1191,8 @@ func _book_stack(parent: Node, pos: Vector3, count: int) -> void:
 			_mat(cols[_rng.randi_range(0, cols.size() - 1)], 0.85))
 		_box(g, "Pages", Vector3(0.008, 0, 0), Vector3(0.225, th * 0.72, 0.16),
 			_mats["paper"])
+		_box(g, "SpineBand", Vector3(-0.121, 0, 0), Vector3(0.004, th * 0.8, 0.03),
+			_mats["brass"])
 		y += th + 0.002
 
 func _mug(parent: Node, pos: Vector3, color: Color) -> void:
@@ -1009,21 +1240,33 @@ func _build_lights() -> void:
 	_env.background_color = Color(0.62, 0.76, 0.92)
 	_env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	_env.ambient_light_color = Color(1.0, 0.94, 0.86)
-	_env.ambient_light_energy = 0.55
+	_env.ambient_light_energy = 0.34 # 压低平光，靠太阳/灯具拉层次（Mobile 无 SSAO/SSIL）
 	_env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	_env.tonemap_exposure = 1.05
+	_env.tonemap_white = 1.0
+	# Glow（Mobile 有限版可用；Compatibility 桌面预览近似）
+	_env.glow_enabled = true
+	_env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
+	_env.glow_intensity = 0.55
+	_env.glow_strength = 0.85
+	_env.glow_bloom = 0.08
+	_env.glow_hdr_threshold = 0.85
 	_env.adjustment_enabled = true
-	_env.adjustment_saturation = 1.06
-	_env.adjustment_contrast = 1.03
+	_env.adjustment_saturation = 0.96
+	_env.adjustment_contrast = 1.04
+	_env.adjustment_brightness = 1.0
 	we.environment = _env
 	add_child(we)
 	# 阳光：从南窗斜射入室（朝西北下方）
 	_sun = DirectionalLight3D.new()
 	_sun.name = "Sun"
 	_sun.shadow_enabled = true
-	_sun.directional_shadow_max_distance = 30.0
+	_sun.directional_shadow_max_distance = 14.0 # 只覆盖房间，阴影分辨率集中
 	_sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	_sun.shadow_bias = 0.06
-	_sun.shadow_opacity = 0.68
+	_sun.directional_shadow_blend_splits = true
+	_sun.shadow_bias = 0.04
+	_sun.shadow_blur = 1.4
+	_sun.shadow_opacity = 0.74
 	_sun.transform = Transform3D(
 		Basis.looking_at(Vector3(0.28, -0.78, -0.56).normalized(), Vector3.UP),
 		Vector3(-1.0, 5.0, 6.0))
@@ -1045,7 +1288,42 @@ func _build_lights() -> void:
 	_gallery_spot.spot_range = 4.5
 	_gallery_spot.spot_angle = 58.0
 	_gallery_spot.spot_attenuation = 0.7
+	_gallery_spot.shadow_enabled = true
+	_gallery_spot.shadow_blur = 1.2
+	_gallery_spot.shadow_opacity = 0.55
 	add_child(_gallery_spot)
+	# 落地灯阴影（单盏 cube shadow，池内可控）
+	_lamp_light.shadow_enabled = true
+	_lamp_light.omni_shadow_mode = OmniLight3D.SHADOW_CUBE
+	_lamp_light.shadow_blur = 1.3
+	_lamp_light.shadow_opacity = 0.6
+	# 吊灯向下 Spot 阴影池（茶几/沙发区落地感）
+	_pendant_spot = SpotLight3D.new()
+	_pendant_spot.name = "PendantSpot"
+	_pendant_spot.position = Vector3(1.78, 2.30, 0)
+	_pendant_spot.rotation_degrees = Vector3(-90, 0, 0)
+	_pendant_spot.light_color = Color(1, 0.87, 0.68)
+	_pendant_spot.light_energy = 0.35
+	_pendant_spot.spot_range = 5.0
+	_pendant_spot.spot_angle = 64.0
+	_pendant_spot.spot_attenuation = 0.9
+	_pendant_spot.shadow_enabled = true
+	_pendant_spot.shadow_blur = 1.3
+	_pendant_spot.shadow_opacity = 0.6
+	add_child(_pendant_spot)
+	# 房间反射探针（box projection + interior，玻璃/黄铜/地板反光有内容）
+	var probe := ReflectionProbe.new()
+	probe.name = "RoomProbe"
+	probe.position = Vector3(0, 1.55, 0)
+	probe.extents = Vector3(3.45, 1.5, 2.75)
+	probe.origin_offset = Vector3.ZERO
+	probe.interior = true
+	probe.box_projection = true
+	probe.intensity = 0.55
+	probe.max_distance = 8.0
+	probe.ambient_mode = ReflectionProbe.AMBIENT_DISABLED
+	probe.update_mode = ReflectionProbe.UPDATE_ONCE
+	add_child(probe)
 
 func _omni(node_name: String, pos: Vector3, color: Color, energy: float,
 		range_m: float) -> OmniLight3D:
@@ -1066,35 +1344,43 @@ func _apply_lighting() -> void:
 	var snow := weather_mode == 2
 	if daytime:
 		_env.background_color = Color(0.55, 0.68, 0.85) if rain else Color(0.62, 0.78, 0.94)
-		_env.ambient_light_energy = 0.42 if rain else (0.64 if snow else 0.56)
+		_env.ambient_light_energy = 0.30 if rain else (0.42 if snow else 0.34)
+		_env.tonemap_exposure = 0.96 if rain else 1.0
+		_env.glow_bloom = 0.05
 		_env.ambient_light_color = Color(0.88, 0.92, 1.0) if (rain or snow) \
 			else Color(1.0, 0.94, 0.86)
-		_sun.light_energy = 0.35 if rain else (0.75 if snow else 1.25)
+		_sun.light_energy = 0.45 if rain else (0.85 if snow else 1.32)
 		_sun.light_color = Color(0.82, 0.88, 1.0) if (rain or snow) else Color(1.0, 0.93, 0.82)
-		_pendant.light_energy = 0.30
-		_window_fill.light_energy = 0.28 if rain else (0.65 if snow else 0.55)
-		_gallery_spot.light_energy = 0.55
+		_pendant.light_energy = 0.22
+		_pendant_spot.light_energy = 0.15
+		_window_fill.light_energy = 0.30 if rain else (0.60 if snow else 0.48)
+		_gallery_spot.light_energy = 0.50
 		_tv_glow.light_energy = 0.30
 		_backdrop_mat.albedo_texture = _tex(TEX + "sky_day.png")
 		_backdrop_mat.albedo_color = Color(0.42, 0.50, 0.62) if rain else Color(1, 1, 1)
 	else:
 		_env.background_color = Color(0.05, 0.07, 0.16)
-		_env.ambient_light_energy = 0.15 if theme_index == 3 else 0.18
+		_env.ambient_light_energy = 0.085 if theme_index == 3 else 0.105
+		_env.tonemap_exposure = 0.98
+		_env.glow_bloom = 0.10
 		_env.ambient_light_color = Color(0.55, 0.62, 0.92)
-		_sun.light_energy = 0.10 # 月光
+		_sun.light_energy = 0.12 # 月光
 		_sun.light_color = Color(0.62, 0.72, 1.0)
-		_pendant.light_energy = 1.20 if theme_index == 3 else 1.05
+		_pendant.light_energy = 0.85 if theme_index == 3 else 0.72
+		_pendant_spot.light_energy = 1.70 if theme_index == 3 else 1.45
 		_window_fill.light_energy = 0.10 if snow else 0.06
-		_gallery_spot.light_energy = 0.95
+		_gallery_spot.light_energy = 0.90
 		_tv_glow.light_energy = 0.55
 		_backdrop_mat.albedo_texture = _tex(TEX + "sky_night.png")
 		_backdrop_mat.albedo_color = Color(0.55, 0.60, 0.72) if rain else Color(1, 1, 1)
 	_lamp_light.visible = lamp_on
-	_lamp_light.light_energy = 1.25 if not daytime else 0.85
+	_lamp_light.light_energy = 1.15 if not daytime else 0.45
 	if _shade_mat:
-		_shade_mat.emission_energy_multiplier = 1.15 if lamp_on else 0.04
+		_shade_mat.emission_energy_multiplier = (0.45 if daytime else 1.15) if lamp_on else 0.04
+	if _pend_shade_mat:
+		_pend_shade_mat.emission_energy_multiplier = 0.55 if not daytime else 0.12
 	if _bulb_mat:
-		_bulb_mat.emission_energy_multiplier = 1.7 if not daytime else 0.8
+		_bulb_mat.emission_energy_multiplier = 1.7 if not daytime else 0.5
 
 # ------------------------------------------------------------------ 天气
 
@@ -1170,46 +1456,50 @@ func _apply_weather() -> void:
 func _apply_theme() -> void:
 	if _mats.is_empty():
 		return
-	# role -> Color；floor/rug 另换贴图
+	# role -> Color（PBR diffuse 染色；默认主题降饱和：酒红沙发/深绿墙/暖橡木）
 	var palettes: Array[Dictionary] = [
 		{ # 0 温馨复古
-			"wall_main": Color(0.93, 0.86, 0.74), "wall_accent": Color(0.17, 0.31, 0.29),
-			"ceiling": Color(0.96, 0.94, 0.90), "trim": Color(0.95, 0.92, 0.86),
-			"floor": Color(1, 0.96, 0.90), "wood_dark": Color(1, 0.94, 0.88),
-			"wood_mid": Color(0.72, 0.52, 0.36), "sofa": Color(0.60, 0.14, 0.13),
-			"sofa_dark": Color(0.48, 0.11, 0.11), "rug": Color(1, 1, 1),
-			"curtain": Color(0.72, 0.38, 0.18), "pillow_a": Color(0.88, 0.64, 0.22),
-			"pillow_b": Color(0.20, 0.45, 0.46), "pillow_c": Color(0.94, 0.89, 0.80),
-			"pot": Color(0.62, 0.36, 0.26),
+			"wall_main": Color(0.97, 0.91, 0.81), "wall_accent": Color(0.13, 0.25, 0.23),
+			"ceiling": Color(0.98, 0.96, 0.92), "trim": Color(0.94, 0.90, 0.84),
+			"floor": Color(0.94, 0.88, 0.80), "wood_dark": Color(1.32, 1.30, 1.24),
+			"wood_mid": Color(2.15, 1.72, 1.32), "sofa": Color(0.38, 0.09, 0.10),
+			"sofa_dark": Color(0.30, 0.07, 0.08), "rug": Color(0.44, 0.15, 0.15),
+			"rug_border": Color(0.76, 0.62, 0.42),
+			"curtain": Color(0.60, 0.34, 0.21), "pillow_a": Color(0.68, 0.48, 0.22),
+			"pillow_b": Color(0.19, 0.40, 0.40), "pillow_c": Color(0.93, 0.88, 0.79),
+			"pot": Color(0.58, 0.34, 0.25),
 		},
 		{ # 1 现代简洁
-			"wall_main": Color(0.94, 0.95, 0.96), "wall_accent": Color(0.34, 0.40, 0.47),
-			"ceiling": Color(0.98, 0.98, 0.99), "trim": Color(0.97, 0.97, 0.97),
-			"floor": Color(0.96, 0.97, 1.0), "wood_dark": Color(0.62, 0.60, 0.60),
-			"wood_mid": Color(0.55, 0.52, 0.50), "sofa": Color(0.40, 0.47, 0.57),
-			"sofa_dark": Color(0.33, 0.39, 0.48), "rug": Color(1, 1, 1),
-			"curtain": Color(0.86, 0.89, 0.93), "pillow_a": Color(0.92, 0.72, 0.30),
-			"pillow_b": Color(0.30, 0.55, 0.62), "pillow_c": Color(0.95, 0.95, 0.94),
-			"pot": Color(0.45, 0.47, 0.50),
+			"wall_main": Color(0.95, 0.96, 0.97), "wall_accent": Color(0.36, 0.42, 0.49),
+			"ceiling": Color(0.98, 0.98, 0.99), "trim": Color(0.96, 0.96, 0.96),
+			"floor": Color(0.90, 0.93, 0.98), "wood_dark": Color(0.72, 0.74, 0.80),
+			"wood_mid": Color(1.25, 1.22, 1.25), "sofa": Color(0.38, 0.45, 0.55),
+			"sofa_dark": Color(0.31, 0.37, 0.46), "rug": Color(0.42, 0.47, 0.54),
+			"rug_border": Color(0.82, 0.84, 0.86),
+			"curtain": Color(0.84, 0.87, 0.91), "pillow_a": Color(0.85, 0.66, 0.30),
+			"pillow_b": Color(0.28, 0.50, 0.57), "pillow_c": Color(0.94, 0.94, 0.93),
+			"pot": Color(0.44, 0.46, 0.49),
 		},
 		{ # 2 粉色少女
-			"wall_main": Color(0.98, 0.89, 0.91), "wall_accent": Color(0.86, 0.55, 0.64),
+			"wall_main": Color(0.98, 0.90, 0.92), "wall_accent": Color(0.82, 0.53, 0.62),
 			"ceiling": Color(1.0, 0.96, 0.96), "trim": Color(1.0, 0.97, 0.97),
-			"floor": Color(1, 0.93, 0.94), "wood_dark": Color(1, 0.88, 0.88),
-			"wood_mid": Color(0.85, 0.62, 0.58), "sofa": Color(0.95, 0.58, 0.70),
-			"sofa_dark": Color(0.88, 0.48, 0.61), "rug": Color(1, 1, 1),
-			"curtain": Color(0.97, 0.66, 0.78), "pillow_a": Color(1.0, 0.98, 0.95),
-			"pillow_b": Color(0.72, 0.62, 0.92), "pillow_c": Color(0.98, 0.80, 0.86),
-			"pot": Color(0.92, 0.68, 0.72),
+			"floor": Color(1.0, 0.93, 0.94), "wood_dark": Color(1.02, 0.88, 0.88),
+			"wood_mid": Color(1.85, 1.35, 1.25), "sofa": Color(0.88, 0.52, 0.64),
+			"sofa_dark": Color(0.80, 0.43, 0.56), "rug": Color(0.78, 0.52, 0.60),
+			"rug_border": Color(0.97, 0.88, 0.90),
+			"curtain": Color(0.92, 0.62, 0.74), "pillow_a": Color(0.98, 0.95, 0.92),
+			"pillow_b": Color(0.66, 0.57, 0.86), "pillow_c": Color(0.96, 0.78, 0.84),
+			"pot": Color(0.88, 0.64, 0.68),
 		},
 		{ # 3 夜晚氛围
-			"wall_main": Color(0.34, 0.36, 0.50), "wall_accent": Color(0.14, 0.18, 0.34),
-			"ceiling": Color(0.42, 0.44, 0.58), "trim": Color(0.55, 0.56, 0.66),
-			"floor": Color(0.62, 0.56, 0.68), "wood_dark": Color(0.66, 0.58, 0.66),
-			"wood_mid": Color(0.42, 0.34, 0.40), "sofa": Color(0.46, 0.12, 0.20),
-			"sofa_dark": Color(0.36, 0.09, 0.16), "rug": Color(0.72, 0.66, 0.80),
-			"curtain": Color(0.28, 0.32, 0.56), "pillow_a": Color(0.80, 0.58, 0.24),
-			"pillow_b": Color(0.22, 0.34, 0.52), "pillow_c": Color(0.72, 0.70, 0.80),
+			"wall_main": Color(0.36, 0.38, 0.52), "wall_accent": Color(0.15, 0.19, 0.36),
+			"ceiling": Color(0.44, 0.46, 0.60), "trim": Color(0.55, 0.56, 0.66),
+			"floor": Color(0.60, 0.55, 0.68), "wood_dark": Color(0.68, 0.60, 0.70),
+			"wood_mid": Color(0.95, 0.75, 0.85), "sofa": Color(0.42, 0.11, 0.19),
+			"sofa_dark": Color(0.33, 0.08, 0.15), "rug": Color(0.34, 0.20, 0.34),
+			"rug_border": Color(0.62, 0.56, 0.72),
+			"curtain": Color(0.28, 0.32, 0.56), "pillow_a": Color(0.74, 0.54, 0.24),
+			"pillow_b": Color(0.21, 0.33, 0.50), "pillow_c": Color(0.70, 0.68, 0.78),
 			"pot": Color(0.40, 0.32, 0.42),
 		},
 	]
@@ -1217,13 +1507,11 @@ func _apply_theme() -> void:
 	for role in pal:
 		if _mats.has(role):
 			(_mats[role] as StandardMaterial3D).albedo_color = pal[role]
-	var floor_tex := "wood_floor_light.png" if theme_index in [1, 2] else "wood_floor.png"
-	(_mats["floor"] as StandardMaterial3D).albedo_texture = _tex(TEX + floor_tex)
-	var rug_tex: String = ["rug.png", "rug_modern.png", "rug_pink.png", "rug.png"][theme_index]
-	(_mats["rug"] as StandardMaterial3D).albedo_texture = _tex(TEX + rug_tex)
 	if _pendant:
 		_pendant.light_color = [Color(1, 0.87, 0.68), Color(1, 0.95, 0.88),
 			Color(1, 0.86, 0.82), Color(1, 0.78, 0.52)][theme_index]
+	if _pendant_spot:
+		_pendant_spot.light_color = _pendant.light_color
 	if _lamp_light:
 		_lamp_light.light_color = [Color(1, 0.82, 0.58), Color(1, 0.92, 0.80),
 			Color(1, 0.84, 0.76), Color(1, 0.74, 0.46)][theme_index]

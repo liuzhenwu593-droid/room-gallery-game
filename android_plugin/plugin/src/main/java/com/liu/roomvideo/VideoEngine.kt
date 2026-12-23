@@ -64,6 +64,9 @@ class VideoEngine(private val context: Context) {
     @Volatile private var loopEnabled = true
     @Volatile private var volume = 1.0f
     @Volatile private var lastError = ""
+    // 会话代次：切换/停止视频时 +1，旧会话转换线程的迟到帧直接丢弃
+    // （同尺寸切换时仅靠宽高判断挡不住旧帧串入新视频）。
+    @Volatile private var generation = 0
 
     // 帧双缓冲：转换线程写 back，写完在锁内交换；取帧在锁内 clone front。
     private val frameLock = Any()
@@ -105,13 +108,17 @@ class VideoEngine(private val context: Context) {
 
     fun pause() {
         val s = session ?: return
+        if (s.ended) return
         s.userPaused = true
         try { s.player?.pause() } catch (_: Exception) {}
     }
 
     fun resume() {
         val s = session ?: return
-        if (s.ended) return
+        if (s.ended) {
+            s.userPaused = false
+            return
+        }
         s.userPaused = false
         if (!s.paused) {
             try { s.player?.start() } catch (_: Exception) {}
@@ -184,6 +191,12 @@ class VideoEngine(private val context: Context) {
         var convertThread: HandlerThread? = null
         try {
             when {
+                path.startsWith("user://") || path.startsWith("res://") -> {
+                    // 虚拟路径不是真实文件，MediaCodec 打不开；
+                    // 主逻辑必须先转 OS.get_user_data_dir() 绝对路径。
+                    throw IllegalArgumentException(
+                        "Virtual path not playable, pass absolute path: $path")
+                }
                 path.startsWith("content://") -> {
                     val uri = Uri.parse(path)
                     pfd = context.contentResolver.openFileDescriptor(uri, "r")
@@ -245,8 +258,13 @@ class VideoEngine(private val context: Context) {
             )
             convertThread = HandlerThread("RoomVideo-Convert").apply { start() }
             val handler = Handler(convertThread.looper)
+            val gen = ++generation
             imageReader.setOnImageAvailableListener({ reader ->
-                convertLatest(reader, rotation, outW, outH)
+                if (gen == generation) {
+                    convertLatest(reader, rotation, outW, outH)
+                } else {
+                    try { reader.acquireLatestImage()?.close() } catch (_: Exception) {}
+                }
             }, handler)
 
             val mime = videoFormat.getString(MediaFormat.KEY_MIME)
@@ -359,6 +377,7 @@ class VideoEngine(private val context: Context) {
         var clockStartNs = System.nanoTime()
         var lastSyncCheckNs = clockStartNs
         var firstFrame = true
+        var ptsOffsetMs = -1  // 首帧 PTS，部分 MP4 不从 0 开始，pacing 用相对值
 
         try {
             while (!s.stopRequested) {
@@ -409,10 +428,13 @@ class VideoEngine(private val context: Context) {
                             // 循环重启：重置时钟与状态
                             inputEos = false
                             firstFrame = true
+                            ptsOffsetMs = -1
                             clockStartNs = System.nanoTime()
                             lastSyncCheckNs = clockStartNs
                         } else {
-                            val ptsMs = (info.presentationTimeUs / 1000L).toInt()
+                            val rawPtsMs = (info.presentationTimeUs / 1000L).toInt()
+                            if (ptsOffsetMs < 0) ptsOffsetMs = rawPtsMs
+                            val ptsMs = rawPtsMs - ptsOffsetMs
                             // 按 PTS pacing：等到该帧的播放时刻
                             val targetNs = clockStartNs + ptsMs * 1_000_000L
                             val adjusted = sleepUntil(s, targetNs)
@@ -537,6 +559,7 @@ class VideoEngine(private val context: Context) {
     // ---- 停止/释放 -------------------------------------------------------
 
     private fun stopInternal() {
+        generation++
         val s = session ?: return
         session = null
         s.stopRequested = true

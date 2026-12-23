@@ -45,6 +45,8 @@ var video_index := 0
 var tv_playing := false
 var tv_paused := false
 var tv_plugin = null
+var last_import_error := ""
+var pending_pick_slot := -1
 var tv_frame_tex: ImageTexture = null
 var tv_frame_size := Vector2i.ZERO
 var tv_last_counter := -1
@@ -158,6 +160,8 @@ func build_world() -> void:
     tv_viewport.add_child(tv_player)
     if Engine.has_singleton("RoomVideo"):
         tv_plugin = Engine.get_singleton("RoomVideo")
+        if tv_plugin.has_signal("files_picked"):
+            tv_plugin.files_picked.connect(_on_plugin_files_picked)
     music_player = AudioStreamPlayer.new()
     add_child(music_player)
     weather_player = AudioStreamPlayer.new()
@@ -337,6 +341,11 @@ const OBSTACLE_BOXES := [
     [2.94, -1.48, 3.50, 1.48],     # 电视柜
     [-3.50, 1.02, -3.08, 2.46],    # 书架（西墙）
     [-1.95, 2.58, -0.05, 2.80],    # 窗下暖气片
+    [-3.50, -2.80, -2.72, -1.98],  # 西北大绿植
+    [2.72, -2.80, 3.50, -2.00],    # 东北大绿植
+    [0.72, 2.08, 1.32, 2.68],      # 窗边绿植
+    [-3.50, -1.25, -2.75, -0.65],  # 西墙绿植
+    [2.75, 1.55, 3.50, 2.50],      # 东南扶手椅/音响区
 ]
 const OBSTACLE_CIRCLES := [
     [0.45, 1.68, 0.34],            # 圆边几
@@ -398,6 +407,74 @@ func do_jump() -> void:
     vel_y = 3.6
     character.play_action("jump")
 
+
+# 镜头避障盒（3D AABB: min, max）：墙/窗帘/家具/绿植/吊灯。
+# 第三人称镜头沿 target->desired 线段求最近交点并提前停住，
+# 贴墙贴家具转镜头不再穿进模型内部。
+const CAMERA_BOXES := [
+    [Vector3(-3.60, 0.0, -2.90), Vector3(-3.42, 3.10, 2.90)],   # 西墙
+    [Vector3(3.42, 0.0, -2.90), Vector3(3.60, 3.10, 2.90)],     # 东墙/电视墙
+    [Vector3(-3.60, 0.0, -2.90), Vector3(3.60, 3.10, -2.72)],   # 北墙图片墙
+    [Vector3(-3.60, 0.0, 2.52), Vector3(3.60, 3.10, 2.90)],     # 南墙+窗帘
+    [Vector3(-0.10, 0.0, -1.48), Vector3(1.00, 1.18, 1.48)],    # 三人沙发
+    [Vector3(1.40, 0.0, -0.70), Vector3(2.16, 0.62, 0.70)],     # 茶几
+    [Vector3(2.88, 0.0, -1.54), Vector3(3.56, 1.05, 1.54)],     # 电视柜
+    [Vector3(-3.56, 0.0, 0.96), Vector3(-3.02, 2.05, 2.52)],    # 书架
+    [Vector3(1.82, 0.0, 1.42), Vector3(3.02, 1.18, 2.62)],      # 扶手椅
+    [Vector3(-3.40, 0.0, -2.66), Vector3(-2.64, 1.75, -1.90)],  # 西北绿植
+    [Vector3(2.64, 0.0, -2.68), Vector3(3.40, 1.55, -1.92)],    # 东北绿植
+    [Vector3(0.64, 0.0, 2.00), Vector3(1.40, 1.35, 2.76)],      # 窗边绿植
+    [Vector3(-3.44, 0.0, -1.33), Vector3(-2.66, 1.15, -0.57)],  # 西墙绿植
+    [Vector3(-0.86, 0.0, -2.12), Vector3(-0.38, 1.75, -1.64)],  # 落地灯
+    [Vector3(2.92, 0.0, -2.00), Vector3(3.36, 1.25, -1.56)],    # 音响北
+    [Vector3(2.92, 0.0, 1.56), Vector3(3.36, 1.25, 2.00)],      # 音响南
+    [Vector3(0.10, 0.0, 1.34), Vector3(0.80, 0.72, 2.02)],      # 圆边几
+    [Vector3(-0.62, 0.0, 0.72), Vector3(0.06, 0.55, 1.38)],     # 收纳篮
+    [Vector3(-3.60, 2.78, -2.90), Vector3(3.60, 3.20, 2.90)],   # 天花/房梁
+    [Vector3(-3.60, -0.20, -2.90), Vector3(3.60, 0.06, 2.90)],  # 地面
+]
+
+## 线段 from->to 与避障盒（膨胀 radius）求最近进入点，返回钳制后终点。
+## 起点已在盒内时沿线段退回最小距离外（贴家具时镜头拉到人物头顶附近）。
+func clamp_camera_segment(from_pos: Vector3, to_pos: Vector3, radius := 0.16) -> Vector3:
+    var dir := to_pos - from_pos
+    var length := dir.length()
+    if length < 0.001:
+        return to_pos
+    var best_t := 1.0
+    for box in CAMERA_BOXES:
+        var bmin: Vector3 = box[0] - Vector3.ONE * radius
+        var bmax: Vector3 = box[1] + Vector3.ONE * radius
+        var tmin := 0.0
+        var tmax := 1.0
+        var hit := true
+        for axis in 3:
+            var o := from_pos[axis]
+            var d := dir[axis]
+            if absf(d) < 0.00001:
+                if o < bmin[axis] or o > bmax[axis]:
+                    hit = false
+                    break
+            else:
+                var inv := 1.0 / d
+                var t1 := (bmin[axis] - o) * inv
+                var t2 := (bmax[axis] - o) * inv
+                if t1 > t2:
+                    var tmp := t1; t1 = t2; t2 = tmp
+                tmin = maxf(tmin, t1)
+                tmax = minf(tmax, t2)
+                if tmin > tmax:
+                    hit = false
+                    break
+        if hit and tmax >= 0.0 and tmin < best_t:
+            # tmin<=0 表示起点在盒内/贴盒：只允许退到很近处
+            best_t = maxf(tmin, 0.0)
+    if best_t >= 1.0:
+        return to_pos
+    # 在交点前留 6cm，并保证距注视点至少 0.32m（再近就藏人物）
+    var allowed := maxf(best_t * length - 0.06, minf(0.32, length))
+    return from_pos + dir / length * allowed
+
 func update_camera(delta: float) -> void:
     # 镜头角阻尼：拖动改目标角，实际角以约 20/s 指数跟随，
     # 跟手（延迟 <50ms）但滤掉手指抖动，不飘。
@@ -410,6 +487,9 @@ func update_camera(delta: float) -> void:
         var eye := char_pos + Vector3(0, head_h, 0)
         if sitting:
             eye = character.position + Vector3(0, head_h, 0)
+        eye.x = clampf(eye.x, -3.28, 3.28)
+        eye.y = clampf(eye.y, 0.35, 2.72)
+        eye.z = clampf(eye.z, -2.50, 2.50)
         camera.position = eye
         camera.rotation = Vector3(cam_pitch, cam_yaw, 0)
         return
@@ -423,18 +503,20 @@ func update_camera(delta: float) -> void:
         cos(cam_yaw) * cos(cam_pitch)) * dist
     var desired := target + offset
     # 镜头不穿墙：钳在房间内（贴墙时沿墙滑、距离自动缩短）
-    desired.x = clampf(desired.x, -3.32, 3.32)
-    desired.y = clampf(desired.y, 0.40, 2.68)
-    desired.z = clampf(desired.z, -2.62, 2.62)
+    desired.x = clampf(desired.x, -3.26, 3.26)
+    desired.y = clampf(desired.y, 0.38, 2.66)
+    desired.z = clampf(desired.z, -2.44, 2.44)
+    desired = clamp_camera_segment(target, desired)
     if camera.position == Vector3.ZERO:
         camera.position = desired
     else:
-        # 跟随阻尼：位置以 10/s 指数跟随，移动时不抢方向、不生硬
-        camera.position = camera.position.lerp(desired, 1.0 - exp(-10.0 * delta))
+        # 跟随阻尼后再次避障：过渡路径也不许穿墙/家具/绿植
+        var smoothed := camera.position.lerp(desired, 1.0 - exp(-10.0 * delta))
+        camera.position = clamp_camera_segment(target, smoothed)
     camera.look_at(character.position + Vector3(0, 1.60, 0), Vector3.UP)
     # 贴墙镜头被压到人物身上时隐藏人物防穿模闪烁（带迟滞）
     var cam_dist := camera.position.distance_to(target)
-    if character.visible and cam_dist < 0.45:
+    if character.visible and cam_dist < 0.55:
         character.visible = false
     elif not character.visible and cam_dist > 0.70:
         character.visible = true
@@ -595,7 +677,7 @@ func load_gallery() -> void:
     gallery_paths.clear()
     for i in PICTURE_COUNT:
         var found := ""
-        for ext in ["jpg", "jpeg", "png", "webp"]:
+        for ext in ["jpg", "jpeg", "png", "webp", "heic", "heif"]:
             var p := "%s/slot_%02d.%s" % [GALLERY_DIR, i, ext]
             if FileAccess.file_exists(p):
                 found = p
@@ -619,7 +701,68 @@ func refresh_picture(i: int) -> void:
     if ResourceLoader.exists(def_path):
         room.set_picture(i, load(def_path))
 
+
+## 统一选文件入口：安卓走插件自带选择器（复制到 user://imports 后回调
+## 绝对路径），桌面/无插件走 DisplayServer。kind: picture/video/music，
+## picture_single 表示查看器换单张（pending_pick_slot 记槽位）。
+func start_pick(kind: String, multiple: bool) -> void:
+    if tv_plugin != null and tv_plugin.has_method("pick_files"):
+        var dest_dir := to_abs_path("user://imports")
+        DirAccess.make_dir_recursive_absolute(dest_dir)
+        toast("正在打开相册…")
+        if bool(tv_plugin.pick_files(kind, dest_dir, multiple)):
+            return
+        var err := plugin_copy_error()
+        toast("打开相册失败" + (("：" + err) if err != "" else "，请重试"))
+        return
+    match kind:
+        "picture", "picture_single":
+            if multiple:
+                pick_pictures_dialog()
+            else:
+                pick_single_picture_dialog()
+        "video":
+            pick_videos_dialog()
+        "music":
+            pick_music_dialog()
+
+func plugin_copy_error() -> String:
+    if tv_plugin != null and tv_plugin.has_method("get_last_copy_error"):
+        return str(tv_plugin.get_last_copy_error())
+    return ""
+
+func _on_plugin_files_picked(kind: String, joined_paths: String, error: String) -> void:
+    var paths := PackedStringArray()
+    for line in joined_paths.split("\n"):
+        if line.strip_edges() != "":
+            paths.append(line.strip_edges())
+    if paths.is_empty():
+        if error != "":
+            toast("导入失败：" + error)
+        return
+    match kind:
+        "picture":
+            _on_pictures_picked(true, paths, 0)
+        "picture_single":
+            var slot := pending_pick_slot
+            pending_pick_slot = -1
+            if slot >= 0 and import_picture_slot(slot, paths[0]):
+                viewer_index = slot
+                update_viewer_image()
+                toast("已换上新照片")
+            else:
+                toast("照片导入失败，旧图保留：" + last_import_error)
+        "video":
+            _on_videos_picked(true, paths, 0)
+        "music":
+            _on_music_picked(true, paths, 0)
+    if error != "":
+        toast("有文件导入失败：" + error)
+
 func pick_pictures() -> void:
+    start_pick("picture", true)
+
+func pick_pictures_dialog() -> void:
     var filters := PackedStringArray(["*.jpg,*.jpeg,*.png,*.webp;图片;image/jpeg,image/png,image/webp"])
     DisplayServer.file_dialog_show("选择照片（可多选）", "", "", false,
         DisplayServer.FILE_DIALOG_MODE_OPEN_FILES, filters, _on_pictures_picked)
@@ -633,7 +776,7 @@ func _on_pictures_picked(status: bool, paths: PackedStringArray, _idx: int) -> v
         if import_picture_slot(slot, paths[n]):
             ok_count += 1
     if ok_count == 0:
-        toast("照片导入失败，请重新选择")
+        toast("照片导入失败：" + last_import_error)
     elif ok_count < paths.size():
         toast("已换上 %d 张，%d 张导入失败" % [ok_count, paths.size() - ok_count])
     else:
@@ -642,11 +785,22 @@ func _on_pictures_picked(status: bool, paths: PackedStringArray, _idx: int) -> v
 ## 把一张照片导入画廊槽位。复制成功后才删旧槽位文件；
 ## 失败时旧图原样保留，返回 false（调用方 toast 报错，不假成功）。
 func import_picture_slot(slot: int, src: String) -> bool:
-    var ext := infer_extension(src, ["jpg", "jpeg", "png", "webp"], "jpg")
+    var ext := infer_extension(src, ["jpg", "jpeg", "png", "webp", "heic", "heif"], "jpg")
     var dest := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, ext]
-    if not copy_file(src, dest):
+    var staging := "%s/.staging_%02d.%s" % [GALLERY_DIR, slot, ext]
+    if not copy_file(src, staging):
         return false
-    for e in ["jpg", "jpeg", "png", "webp"]:
+    var probe := Image.load_from_file(to_abs_path(staging))
+    if probe == null or probe.get_width() <= 0:
+        DirAccess.remove_absolute(to_abs_path(staging))
+        last_import_error = "E_DECODE: 这张图读不出来（%s 格式可能不支持）" % ext
+        return false
+    if FileAccess.file_exists(dest):
+        DirAccess.remove_absolute(to_abs_path(dest))
+    if DirAccess.rename_absolute(to_abs_path(staging), to_abs_path(dest)) != OK:
+        last_import_error = "E_SAVE: 保存到画廊失败"
+        return false
+    for e in ["jpg", "jpeg", "png", "webp", "heic", "heif"]:
         var old := "%s/slot_%02d.%s" % [GALLERY_DIR, slot, e]
         if old != dest and FileAccess.file_exists(old):
             DirAccess.remove_absolute(old)
@@ -698,6 +852,7 @@ func to_abs_path(path: String) -> String:
 ## 先写 dest + ".part" 临时文件，成功且非空才替换 dest；
 ## 失败删除残片并返回 false，dest 原文件不受影响。
 func copy_file(src: String, dest: String) -> bool:
+    last_import_error = ""
     var dest_abs := to_abs_path(dest)
     DirAccess.make_dir_recursive_absolute(dest_abs.get_base_dir())
     var part_abs := dest_abs + ".part"
@@ -707,8 +862,16 @@ func copy_file(src: String, dest: String) -> bool:
     if src.begins_with("content://"):
         if tv_plugin != null and tv_plugin.has_method("copy_uri_to_file"):
             ok = bool(tv_plugin.copy_uri_to_file(src, part_abs))
+            if not ok:
+                last_import_error = plugin_copy_error()
+                if last_import_error == "":
+                    last_import_error = "E_COPY: 相册文件复制失败"
+        else:
+            last_import_error = "E_NO_PLUGIN: 媒体插件未加载"
     else:
         var fin := FileAccess.open(src, FileAccess.READ)
+        if fin == null:
+            last_import_error = "E_OPEN: 打不开选中文件（%s）" % src.get_file()
         if fin != null:
             var fout := FileAccess.open(part_abs, FileAccess.WRITE)
             if fout != null:
@@ -726,12 +889,33 @@ func copy_file(src: String, dest: String) -> bool:
         if check != null:
             check.close()
     if not ok:
+        if last_import_error == "":
+            last_import_error = "E_EMPTY: 选中的文件是空的或复制中断"
         if FileAccess.file_exists(part_abs):
             DirAccess.remove_absolute(part_abs)
         return false
     if FileAccess.file_exists(dest_abs):
         DirAccess.remove_absolute(dest_abs)
-    return DirAccess.rename_absolute(part_abs, dest_abs) == OK
+    var renamed := DirAccess.rename_absolute(part_abs, dest_abs) == OK
+    if not renamed:
+        last_import_error = "E_SAVE: 保存文件失败"
+    return renamed
+
+func pick_single_picture_dialog() -> void:
+    var slot := pending_pick_slot
+    var filters := PackedStringArray(["*.jpg,*.jpeg,*.png,*.webp;图片;image/jpeg,image/png,image/webp"])
+    DisplayServer.file_dialog_show("选择照片", "", "", false,
+        DisplayServer.FILE_DIALOG_MODE_OPEN_FILE, filters,
+        func(status: bool, paths: PackedStringArray, _i: int) -> void:
+            if status and not paths.is_empty():
+                if import_picture_slot(slot, paths[0]):
+                    update_viewer_image()
+                    toast("已换上新照片")
+                else:
+                    toast("照片导入失败，旧图保留：" + last_import_error)
+            elif status:
+                toast("没有选中照片"))
+
 
 # 原图查看器
 func open_viewer(i: int) -> void:
@@ -811,6 +995,9 @@ func save_video_list() -> void:
     f.store_string(JSON.stringify(video_list))
 
 func pick_videos() -> void:
+    start_pick("video", true)
+
+func pick_videos_dialog() -> void:
     var filters := PackedStringArray(["*.mp4,*.mov,*.mkv,*.webm,*.ogv;视频;video/mp4,video/quicktime,video/x-matroska,video/webm"])
     DisplayServer.file_dialog_show("选择视频（可多选）", "", "", false,
         DisplayServer.FILE_DIALOG_MODE_OPEN_FILES, filters, _on_videos_picked)
@@ -843,7 +1030,7 @@ func _on_videos_picked(status: bool, paths: PackedStringArray, _idx: int) -> voi
         toast("已添加视频，开始播放" if fail_count == 0
             else "已添加视频，%d 个导入失败" % fail_count)
     else:
-        toast("视频导入失败，请重新选择")
+        toast("视频导入失败：" + last_import_error)
 
 func play_current_video() -> void:
     if video_list.is_empty():
@@ -879,7 +1066,10 @@ func play_current_video() -> void:
             return
         tv_playing = bool(tv_plugin.play_video(abs_path))
         if not tv_playing:
-            toast("这个视频播放失败，换一个试试")
+            var perr := ""
+            if tv_plugin.has_method("get_last_error"):
+                perr = str(tv_plugin.get_last_error())
+            toast("这个视频播放失败" + (("：" + perr) if perr != "" else "，换一个试试"))
     else:
         tv_playing = false
         toast("当前设备不支持播放这个格式的视频")
@@ -956,6 +1146,9 @@ func update_tv(_delta: float) -> void:
 
 # ---------------- 音乐 ----------------
 func pick_music() -> void:
+    start_pick("music", false)
+
+func pick_music_dialog() -> void:
     var filters := PackedStringArray(["*.mp3,*.ogg,*.wav,*.m4a;音乐;audio/mpeg,audio/ogg,audio/wav,audio/mp4"])
     DisplayServer.file_dialog_show("选择音乐", "", "", false,
         DisplayServer.FILE_DIALOG_MODE_OPEN_FILE, filters, _on_music_picked)
@@ -976,7 +1169,7 @@ func _on_music_picked(status: bool, paths: PackedStringArray, _idx: int) -> void
         save_settings()
         load_music(dest, true)
     else:
-        toast("音乐导入失败，请重新选择")
+        toast("音乐导入失败：" + last_import_error)
 
 func load_music(path: String, autoplay: bool) -> void:
     var ext := path.get_extension().to_lower()
@@ -1682,17 +1875,8 @@ func build_viewer() -> void:
     close_btn.offset_bottom = 76
     close_btn.pivot_offset = Vector2(60, 28)
     var change_btn := make_button("换这张", viewer, func() -> void:
-        var slot := viewer_index
-        var filters := PackedStringArray(["*.jpg,*.jpeg,*.png,*.webp;图片;image/jpeg,image/png,image/webp"])
-        DisplayServer.file_dialog_show("选择照片", "", "", false,
-            DisplayServer.FILE_DIALOG_MODE_OPEN_FILE, filters,
-            func(status: bool, paths: PackedStringArray, _i: int) -> void:
-                if status and not paths.is_empty():
-                    if import_picture_slot(slot, paths[0]):
-                        update_viewer_image()
-                        toast("已换上新照片")
-                    else:
-                        toast("照片导入失败，旧图保留")))
+        pending_pick_slot = viewer_index
+        start_pick("picture_single", false))
     change_btn.set_anchors_preset(Control.PRESET_TOP_LEFT)
     change_btn.offset_left = 20
     change_btn.offset_right = 150

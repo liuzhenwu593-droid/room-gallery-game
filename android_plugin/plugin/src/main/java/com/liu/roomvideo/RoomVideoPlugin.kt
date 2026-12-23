@@ -1,8 +1,13 @@
 package com.liu.roomvideo
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.util.Log
+import java.io.File
 import org.godotengine.godot.Godot
 import org.godotengine.godot.plugin.GodotPlugin
+import org.godotengine.godot.plugin.SignalInfo
 import org.godotengine.godot.plugin.UsedByGodot
 
 /**
@@ -21,6 +26,11 @@ import org.godotengine.godot.plugin.UsedByGodot
 class RoomVideoPlugin(godot: Godot) : GodotPlugin(godot) {
 
     private var engine: VideoEngine? = null
+    private var pendingPickKind: String = ""
+    private var pendingPickDir: String = ""
+    @Volatile private var lastCopyError: String = ""
+
+    override fun getPluginSignals(): Set<SignalInfo> = setOf(FILES_PICKED_SIGNAL)
 
     override fun getPluginName(): String = PLUGIN_NAME
 
@@ -113,7 +123,9 @@ class RoomVideoPlugin(godot: Godot) : GodotPlugin(godot) {
     @UsedByGodot
     fun copy_uri_to_file(uri: String, destAbs: String): Boolean {
         val act = activity ?: return false
-        return UriCopy.copyToFile(act.applicationContext, uri, destAbs)
+        val ok = UriCopy.copyToFile(act.applicationContext, uri, destAbs)
+        if (!ok) lastCopyError = UriCopy.lastError
+        return ok
     }
 
     /** content:// 的显示名（如 "IMG_0001.jpg"），推断扩展名用；查不到返回 ""。 */
@@ -129,6 +141,142 @@ class RoomVideoPlugin(godot: Godot) : GodotPlugin(godot) {
         val act = activity ?: return ""
         return UriCopy.mimeType(act.applicationContext, uri)
     }
+
+
+    /**
+     * 自带系统选择器（绕开 Godot 4.5 DisplayServer.file_dialog_show 在
+     * vivo 等相册下回调路径不可读的问题）：ACTION_OPEN_DOCUMENT 选文件，
+     * onMainActivityResult 里趁临时授权有效同步打开 fd，再异步复制到
+     * destDirAbs 私有目录，最后发 files_picked(kind, 绝对路径换行拼接, 错误)。
+     * kind: picture / video / music。取消选择时 paths 与 error 都为空。
+     */
+    @UsedByGodot
+    fun pick_files(kind: String, destDirAbs: String, multiple: Boolean): Boolean {
+        val act = activity ?: run { lastCopyError = "E_NO_ACTIVITY: 界面未就绪"; return false }
+        pendingPickKind = kind
+        pendingPickDir = destDirAbs
+        val mime = when (kind) {
+            "video" -> "video/*"
+            "music" -> "audio/*"
+            else -> "image/*"
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mime
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        return try {
+            act.startActivityForResult(intent, REQUEST_PICK_FILES)
+            true
+        } catch (e: Exception) {
+            // 个别 ROM 没有 OPEN_DOCUMENT 处理者，退回 GET_CONTENT（vivo 相册）
+            try {
+                val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mime
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                act.startActivityForResult(fallback, REQUEST_PICK_FILES)
+                true
+            } catch (e2: Exception) {
+                lastCopyError = "E_NO_PICKER: ${e2.javaClass.simpleName} ${e2.message ?: ""}".trim()
+                Log.e(TAG, "pick_files failed", e2)
+                false
+            }
+        }
+    }
+
+    override fun onMainActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQUEST_PICK_FILES) return
+        val kind = pendingPickKind
+        val destDir = pendingPickDir
+        pendingPickKind = ""
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            emitSignal(FILES_PICKED_SIGNAL.name, kind, "", "")
+            return
+        }
+        val act = activity
+        if (act == null) {
+            emitSignal(FILES_PICKED_SIGNAL.name, kind, "", "E_NO_ACTIVITY: 界面未就绪")
+            return
+        }
+        val uris = mutableListOf<Uri>()
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) data.data?.let { uris.add(it) }
+        if (uris.isEmpty()) {
+            emitSignal(FILES_PICKED_SIGNAL.name, kind, "", "E_NO_URI: 相册没有返回文件")
+            return
+        }
+        // 趁授权有效：尝试持久授权 + 同步打开每个 fd，之后复制不再依赖授权
+        val jobs = mutableListOf<Triple<android.os.ParcelFileDescriptor, String, String>>()
+        var firstError = ""
+        val stamp = System.currentTimeMillis()
+        uris.forEachIndexed { index, uri ->
+            try {
+                val flags = data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
+                if (flags != 0) act.contentResolver.takePersistableUriPermission(uri, flags)
+            } catch (_: Exception) { /* vivo 相册常不给持久授权，靠 fd */ }
+            val display = UriCopy.displayName(act.applicationContext, uri.toString())
+            val mime = UriCopy.mimeType(act.applicationContext, uri.toString())
+            val ext = extensionFor(display, mime, kind)
+            val base = sanitizeBase(display.substringBeforeLast('.', "picked_$index"))
+            val dest = File(destDir, "${stamp}_${index}_${base}.$ext").absolutePath
+            val pfd = UriCopy.openFd(act.applicationContext, uri)
+            if (pfd == null) {
+                if (firstError.isEmpty()) firstError = UriCopy.lastError.ifEmpty { "E_OPEN: 打不开选中文件" }
+            } else {
+                jobs.add(Triple(pfd, dest, uri.toString()))
+            }
+        }
+        if (jobs.isEmpty()) {
+            lastCopyError = firstError
+            emitSignal(FILES_PICKED_SIGNAL.name, kind, "", firstError)
+            return
+        }
+        Thread({
+            val copied = mutableListOf<String>()
+            var error = firstError
+            for ((pfd, dest, _) in jobs) {
+                if (UriCopy.copyFdToFile(pfd, dest)) copied.add(dest)
+                else if (error.isEmpty()) error = UriCopy.lastError
+            }
+            lastCopyError = error
+            Log.i(TAG, "pick_files kind=$kind copied=${copied.size}/${uris.size} error=$error")
+            emitSignal(FILES_PICKED_SIGNAL.name, kind, copied.joinToString("\n"), error)
+        }, "RoomVideo-PickCopy").start()
+    }
+
+    private fun sanitizeBase(name: String): String {
+        val cleaned = name.replace(Regex("[^A-Za-z0-9_\-\u4e00-\u9fff]"), "_").trim('_')
+        return cleaned.ifEmpty { "picked" }.take(60)
+    }
+
+    private fun extensionFor(display: String, mime: String, kind: String): String {
+        val fromName = display.substringAfterLast('.', "").lowercase()
+        val allowed = when (kind) {
+            "video" -> setOf("mp4", "mov", "mkv", "webm", "ogv", "3gp")
+            "music" -> setOf("mp3", "ogg", "wav", "m4a", "flac")
+            else -> setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif")
+        }
+        if (fromName in allowed) return fromName
+        return when (mime.lowercase()) {
+            "image/jpeg" -> "jpg"; "image/png" -> "png"; "image/webp" -> "webp"
+            "image/gif" -> "gif"; "image/heic" -> "heic"; "image/heif" -> "heif"
+            "video/mp4" -> "mp4"; "video/quicktime" -> "mov"
+            "video/x-matroska" -> "mkv"; "video/webm" -> "webm"; "video/ogg" -> "ogv"
+            "audio/mpeg" -> "mp3"; "audio/ogg" -> "ogg"; "audio/wav", "audio/x-wav" -> "wav"
+            "audio/mp4" -> "m4a"; "audio/flac" -> "flac"
+            else -> when (kind) { "video" -> "mp4"; "music" -> "mp3"; else -> "jpg" }
+        }
+    }
+
+    @UsedByGodot
+    fun get_last_copy_error(): String = lastCopyError.ifEmpty { UriCopy.lastError }
 
     // ---- 附加接口（主逻辑可选使用） -------------------------------------
 
@@ -175,5 +323,8 @@ class RoomVideoPlugin(godot: Godot) : GodotPlugin(godot) {
     companion object {
         private const val TAG = "RoomVideo"
         const val PLUGIN_NAME = "RoomVideo"
+        private const val REQUEST_PICK_FILES = 0x5247
+        private val FILES_PICKED_SIGNAL = SignalInfo(
+            "files_picked", String::class.java, String::class.java, String::class.java)
     }
 }

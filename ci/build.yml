@@ -23,9 +23,9 @@ env:
   PROJECT_DIR: project
   PLUGIN_DIR: android_plugin
   PACKAGE_NAME: com.liu.roomgallery
-  VERSION_NAME: "1.1.0"
-  VERSION_CODE: "2" # 每次正式发版手动 +1；同 code 覆盖安装也可以（同签名）
-  APK_NAME: room-gallery-1.0.0.apk
+  VERSION_NAME: "1.1.1"
+  VERSION_CODE: "3" # 每次正式发版手动 +1；同 code 覆盖安装也可以（同签名）
+  APK_NAME: room-gallery-1.1.1.apk
 
 jobs:
   build:

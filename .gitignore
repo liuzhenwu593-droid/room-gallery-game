@@ -1,0 +1,6 @@
+project/.godot/
+project/android/
+project/export_presets.cfg
+project/addons/RoomVideo/bin/
+*.keystore
+*.jks

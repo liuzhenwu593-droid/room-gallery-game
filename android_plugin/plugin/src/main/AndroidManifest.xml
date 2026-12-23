@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 仅 Android 9 及以下 save_image_to_gallery 写公共相册需要；
+         Android 10+ 走 MediaStore 无需权限。maxSdkVersion 保证新系统不申请。 -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <application>
+        <!-- Godot Android plugin v2 注册：name 后缀 = 单例名，
+             value = 插件入口类全名。两者与 RoomVideoPlugin.getPluginName()
+             必须一致，否则 Engine.get_singleton("RoomVideo") 拿不到。 -->
+        <meta-data
+            android:name="org.godotengine.plugin.v2.RoomVideo"
+            android:value="com.liu.roomvideo.RoomVideoPlugin" />
+    </application>
+
+</manifest>

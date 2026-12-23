@@ -1,0 +1,232 @@
+# 图片墙小房间 — Android release APK CI（草案）
+# 放置位置：仓库根 .github/workflows/build.yml
+# 假定仓库布局：project/（Godot 工程） android_plugin/（RoomVideo 插件） ci/（本目录脚本）
+# 需要的 Secrets（缺任一直接失败，绝不出 debug 包）：
+#   ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+#   ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # 发布 ci-latest release 需要
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.5.2"
+  PROJECT_DIR: project
+  PLUGIN_DIR: android_plugin
+  PACKAGE_NAME: com.liu.roomgallery
+  VERSION_NAME: "1.0.0"
+  VERSION_CODE: "1" # 每次正式发版手动 +1；同 code 覆盖安装也可以（同签名）
+  APK_NAME: room-gallery-1.0.0.apk
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 检查签名 Secrets（缺一直接失败）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD \
+                      ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::缺少 Secret: $name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "签名 Secrets 不齐，拒绝构建（不出 debug 包）。"
+            exit 1
+          fi
+          echo "签名 Secrets 齐全"
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Gradle 8.9（构建插件 AAR 用，仓库未附 wrapper 二进制）
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: 安装 Android SDK 组件
+        uses: android-actions/setup-android@v3
+      - name: sdkmanager 安装 platform/build-tools/NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.1" \
+            "ndk;28.1.13356709"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+
+      - name: 下载 Godot 4.5.2 editor + export templates
+        run: |
+          set -euo pipefail
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          curl -fL -o /tmp/godot.zip \
+            "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fL -o /tmp/templates.tpz \
+            "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q /tmp/godot.zip -d /tmp/godot-bin
+          chmod +x "/tmp/godot-bin/Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          sudo ln -sf "/tmp/godot-bin/Godot_v${GODOT_VERSION}-stable_linux.x86_64" \
+            /usr/local/bin/godot
+          godot --version
+          # export templates 装到 Godot 约定目录（tpz 内是 templates/ 子目录）
+          templates_dir="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$templates_dir" /tmp/templates-unzip
+          unzip -q /tmp/templates.tpz -d /tmp/templates-unzip
+          cp -r /tmp/templates-unzip/templates/. "$templates_dir/"
+          ls "$templates_dir" | head
+
+      - name: 配置 Godot editor settings（JDK/SDK 路径 + debug keystore 占位）
+        run: |
+          set -euo pipefail
+          # Godot 从 editor settings 读 java/android sdk 路径，headless 也一样。
+          # debug keystore 只是满足编辑器校验，release 签名走 Secrets，不会用它签包。
+          keytool -genkeypair -keystore "$RUNNER_TEMP/debug.keystore" \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.5.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "$RUNNER_TEMP/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          cat "$HOME/.config/godot/editor_settings-4.5.tres"
+
+      - name: 还原 release keystore（仅 runner 临时目录）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          chmod 600 "$keystore"
+          # 验证 keystore 能打开且别名存在（不打印任何密码）
+          keytool -list -keystore "$keystore" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "keystore 验证通过，别名存在"
+          # Godot 的 gradle 模板签名只用一个密码（store 与 key 共用
+          # GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD）。若两个密码不同，
+          # 把 CI 副本的 key 密码改成 store 密码再导出（原 keystore 不动）。
+          # PKCS12 格式本来就只有一个密码，keypasswd 失败时警告即可。
+          if [ "$ANDROID_KEY_PASSWORD" != "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "key 密码与 store 密码不同，调整 CI 副本以适配 Godot 单密码签名"
+            keytool -keypasswd -keystore "$keystore" \
+              -alias "$ANDROID_KEY_ALIAS" \
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+              -keypass "$ANDROID_KEY_PASSWORD" \
+              -new "$ANDROID_KEYSTORE_PASSWORD" \
+              || echo "::warning::keypasswd 失败（PKCS12 单密码格式可忽略）；若导出签名失败请检查两个密码"
+          fi
+          echo "RELEASE_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - name: 构建 RoomVideo 插件 AAR
+        run: |
+          gradle -p "$PLUGIN_DIR" :plugin:assembleRelease :plugin:assembleDebug \
+            --stacktrace
+          ls -lh "$PLUGIN_DIR/plugin/build/outputs/aar/"
+
+      - name: 安装插件到 Godot 工程 addons/RoomVideo（v2 规范）
+        run: |
+          chmod +x ci/install_plugin.sh ci/verify_apk.sh
+          ci/install_plugin.sh "$PLUGIN_DIR" "$PROJECT_DIR"
+
+      - name: 生成 export_presets.cfg（无密码，签名靠环境变量注入）
+        run: |
+          python3 ci/generate_export_presets.py \
+            --output "$PROJECT_DIR/export_presets.cfg" \
+            --package "$PACKAGE_NAME" \
+            --app-name "图片墙小房间" \
+            --version-name "$VERSION_NAME" \
+            --version-code "$VERSION_CODE" \
+            --export-path "../build/$APK_NAME"
+          cat "$PROJECT_DIR/export_presets.cfg"
+
+      - name: 安装 Android build template
+        run: |
+          set -euo pipefail
+          # --install-android-build-template 解包 android/build 并写版本标记；
+          # 单独调用在某些版本不会自动退出，用 timeout 兜底，随后校验产物。
+          timeout 180 godot --headless --path "$PROJECT_DIR" \
+            --install-android-build-template || true
+          if [ -d "$PROJECT_DIR/android/build" ]; then
+            echo "android/build 已就绪"
+            ls "$PROJECT_DIR/android/build" | head
+          else
+            echo "::warning::build template 未单独装好，导出时带 flag 再装一次"
+          fi
+
+      - name: 导出 release APK（gradle build，正式签名）
+        env:
+          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: ${{ env.RELEASE_KEYSTORE }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.ANDROID_KEY_ALIAS }}
+          # 与上面 keypasswd 调整对应：Godot 单密码 = store 密码
+          GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          apk_path="$GITHUB_WORKSPACE/build/$APK_NAME"
+          if [ -d "$PROJECT_DIR/android/build" ]; then
+            godot --headless --path "$PROJECT_DIR" \
+              --export-release "Android" "$apk_path"
+          else
+            godot --headless --path "$PROJECT_DIR" \
+              --install-android-build-template \
+              --export-release "Android" "$apk_path"
+          fi
+          ls -lh build/
+
+      - name: 验证 APK（签名/包名/arm64/插件/横屏）
+        run: ci/verify_apk.sh "build/$APK_NAME" "$PACKAGE_NAME" "$VERSION_NAME"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: room-gallery-apk
+          path: build/${{ env.APK_NAME }}
+          if-no-files-found: error
+
+      - name: 发布到 ci-latest release（仅 main）
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 滚动 tag：删旧 release+tag 再建，保证 ci-latest 永远是最新构建
+          gh release delete ci-latest --yes --cleanup-tag || true
+          gh release create ci-latest "build/$APK_NAME" \
+            --title "ci-latest ($VERSION_NAME)" \
+            --notes "自动构建 ${GITHUB_SHA}（Godot $GODOT_VERSION，arm64，正式签名）。覆盖安装即可。" \
+            --prerelease

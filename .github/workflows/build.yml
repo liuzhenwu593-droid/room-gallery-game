@@ -69,6 +69,8 @@ jobs:
 
       - name: 安装 Android SDK 组件
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
       - name: sdkmanager 安装 platform/build-tools/NDK
         run: |
           yes | sdkmanager --licenses > /dev/null || true
